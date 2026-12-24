@@ -2481,6 +2481,9 @@ def passed_source(repo: str, pr: dict[str, Any], merge_base: str, checkout: Path
             if not review or review["head"] != head or review_conclusion(review["findings"])[0] != "success":
                 continue
             source_base = github(f"repos/{repo}/compare/{source['base']['sha']}...{head}?per_page=1")["merge_base_commit"]["sha"]
+            # a source retargeted after its review can hold changes that review never saw.
+            if not review.get("patch") or review["patch"] != merge_base_patch(repo, source_base, head, checkout):
+                continue
             patch = patch or merge_base_patch(repo, merge_base, pr["head"]["sha"], checkout, portable=True)
             if patch and patch == merge_base_patch(repo, source_base, head, checkout, portable=True):
                 return number, review
@@ -2562,16 +2565,21 @@ def pr_review(job: dict[str, Any]) -> None:
                 log("pr_review_skipped", repo=repo, pr=number, key=job["key"], head=head,
                     reviewed_head=latest["head"], round=latest.get("round"))
                 return
-            source = passed_source(repo, pr, merge_base, checkout) if job["kind"] == "pull_request" and not latest else None
+            source = (passed_source(repo, pr, merge_base, checkout)
+                      if check is not None and job["kind"] == "pull_request" and not latest else None)
             if source:
                 conclusion, counts = review_conclusion(source[1]["findings"])
-                finish_review_check(repo, check, job["key"], conclusion,
-                                    f"diff unchanged since #{source[0]}, review skipped · {counts}",
-                                    details_url=source[1].get("html_url"), number=number,
-                                    recover=not job.get("review_only"))
-                log("pr_review_skipped", repo=repo, pr=number, key=job["key"], head=head,
-                    reviewed_head=source[1]["head"], source=source[0])
-                return
+                try:
+                    finish_review_check(repo, check, job["key"], conclusion,
+                                        f"diff unchanged since #{source[0]}, review skipped · {counts}",
+                                        details_url=source[1].get("html_url"), number=number, strict=True,
+                                        recover=not job.get("review_only"))
+                except Exception:
+                    pass  # already logged. the check is the only result here, so without it the normal review runs.
+                else:
+                    log("pr_review_skipped", repo=repo, pr=number, key=job["key"], head=head,
+                        reviewed_head=source[1]["head"], source=source[0])
+                    return
             round_ = max(job.get("round", 1), next_round)
             diff_base = merge_base
             restack = False

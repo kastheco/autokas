@@ -1590,8 +1590,10 @@ class PRReviewStackTests(unittest.TestCase):
         self.pr["base"]["ref"], self.pr["body"] = "main", "production version of #41."
         source = {"number": 41, "merged_at": changes.get("merged_at", "2026-12-24T06:57:24Z"),
                   "base": {"ref": changes.get("base", "staging"), "sha": staging}, "head": {"sha": source_head}}
+        reviewed = runner.merge_base_patch(REPO, staging, source_head, self.smoke.root / "reviewed")
         review = {"id": 700, "user": runner.CONFIG["pr_agent"], "html_url": f"https://github.com/{REPO}/pull/41#pullrequestreview-700",
-                  "body": runner.pr_agent_comment({}, REPO, changes.get("reviewed", source_head), 1, changes.get("findings", []), patch="other")}
+                  "body": runner.pr_agent_comment({}, REPO, changes.get("reviewed", source_head), 1, changes.get("findings", []),
+                                                  patch=changes.get("patch") or reviewed)}
         github = self.github
 
         def with_source(path):
@@ -1618,6 +1620,24 @@ class PRReviewStackTests(unittest.TestCase):
         self.review(command=True)
         self.assertEqual(len(self.calls), 1)
 
+    def test_port_is_reviewed_when_the_skip_cannot_be_published(self):
+        for failing in ("POST", "PATCH"):
+            with self.subTest(failing):
+                self.doCleanups()
+                self.setUp()
+                self.port()
+                requests, failures = self.request, []
+
+                def request(method, path, payload):
+                    if "/check-runs" in path and method == failing and not failures:
+                        failures.append(path)
+                        raise runner.urllib.error.HTTPError(path, 502, "bad gateway", {}, None)
+                    return requests(method, path, payload)
+
+                with patch.object(runner, "github_request", side_effect=request):
+                    self.review()
+                self.assertEqual((len(failures), len(self.calls), len(self.comments)), (1, 1, 1))
+
     def test_push_that_changes_a_skipped_port_is_reviewed_in_full(self):
         self.port()
         self.review()
@@ -1635,7 +1655,8 @@ class PRReviewStackTests(unittest.TestCase):
         for name, changes in {"different diff": {"ported": [*lines[:20], "edited twice", *lines[21:]]},
                               "failed review": {"findings": failing}, "older head reviewed": {"reviewed": "a" * 40},
                               "not merged": {"merged_at": None}, "same target branch": {"base": "main"},
-                              "failed lookup": {"unreadable": True}}.items():
+                              "failed lookup": {"unreadable": True},
+                              "retargeted after its review": {"patch": "reviewed against another base"}}.items():
             with self.subTest(name):
                 self.doCleanups()
                 self.setUp()
