@@ -298,7 +298,8 @@ class ReviewIntakeTests(unittest.TestCase):
 
     def test_picture_and_definition_list_prompts_start_finding_jobs(self) -> None:
         icon = '<picture><source srcset="dark.svg"><img src="bot.svg"></picture>'
-        for heading in ("Prompt for AI Agents", "Prompt to fix review comments"):
+        for heading in ("Prompt for AI Agents", "Prompt to fix review comments", "Prompt to fix issue",
+                        "Prompt to fix issues", "Prompt to fix all issues"):
             for kind in ("pull_request_review", "pull_request_review_comment"):
                 event = review_event()
                 source = event["review"]
@@ -322,6 +323,23 @@ class ReviewIntakeTests(unittest.TestCase):
         body += section("Prompt for AI Agents", "Fix finding B.")
         body += section("Prompt to fix review comments", "Fix finding A and finding B.")
         self.assertEqual(agent_prompt(body), "Fix finding A.\n\nFix finding B.")
+
+    def test_combined_prompt_replaces_the_single_findings_it_repeats(self) -> None:
+        combined = "Inline comments:\nReview comments at @a.py:\n- Line 1: Fix A.\n\nOutside diff comments:\nReview comments at @b.py:\n- Line 2: Fix B."
+        body = section("Prompt to fix issue", "Review comment at @b.py at line 2:\nFix B.")
+        body += section("Prompt to fix all issues", combined)
+        self.assertEqual(agent_prompt(body), combined)
+
+    def test_failed_pre_merge_checks_are_not_findings(self) -> None:
+        preamble = "Verify each finding against current code."
+        finding = "Inline comments:\nReview comments at @a.py:\n- Line 1: Fix A."
+        checks = "Failed pre-merge checks:\n- Linked Issues check:\nImplement the rest of UTM-790."
+        self.assertEqual(agent_prompt(section("Prompt to fix all issues", f"{preamble}\n\n{finding}\n\n---\n\n{checks}")),
+                         f"{preamble}\n\n{finding}")
+        for only_checks in (f"{preamble}\n\n{checks}", checks):
+            event = review_event()
+            event["review"]["body"] = section("Prompt to fix all issues", only_checks)
+            self.assertIsNone(event_job("pull_request_review", event))
 
     def test_summary_without_fix_prompt_does_not_start_work(self) -> None:
         event = review_event()

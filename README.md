@@ -74,7 +74,7 @@ a confirmed fix publication from any supported reviewer—coderabbit, cursor bug
 
 every outcome comment uses one layout: a heading with a status icon (✅ fixed, 🚫 rejected, ⛔ blocked, ❓ uncertain, ↩️ already fixed) and the commit, one line per finding, a **needs you** line when the owner has to decide something, then checks and reasoning in collapsed sections.
 
-Cursor's Bugbot and Security Reviewer both post as `cursor[bot]`. a Security Reviewer finding carries a `CURSOR_AUTOMATION_ID` marker and an "Agentic Security Review" heading. review summaries and issue comments from either bot never start finding jobs. CodeRabbit uses its review prompt first and falls back to the joined inline prompts.
+Cursor's Bugbot and Security Reviewer both post as `cursor[bot]`. a Security Reviewer finding carries a `CURSOR_AUTOMATION_ID` marker and an "Agentic Security Review" heading. review summaries and issue comments from either bot never start finding jobs. CodeRabbit uses its review prompt first and falls back to the joined inline prompts. its failed pre-merge checks are dropped, because they judge the PR's scope, not its code.
 
 for stacked PRs, a confirmed fix push ends publication. the outcome names the upstack PRs that need a restack by their owners, and autokas leaves those branches alone.
 
