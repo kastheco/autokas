@@ -697,7 +697,7 @@ def agent_prompt(body: str) -> str:
     individual = [match for match in matches if match["heading"].lower() == "prompt for ai agents"]
     prompt = "\n\n".join(match["prompt"].strip() for match in (combined or individual or matches))
     # pre-merge checks judge the PR's scope against its ticket. they aren't code findings, and following them grows the PR.
-    findings, checks, _ = prompt.partition("\nFailed pre-merge checks:")
+    findings, *checks = re.split(r"(?m)^Failed pre-merge checks:", prompt, maxsplit=1)
     if not checks:
         return prompt
     return findings.rstrip().removesuffix("---").rstrip() if "Review comment" in findings else ""

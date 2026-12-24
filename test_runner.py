@@ -336,9 +336,10 @@ class ReviewIntakeTests(unittest.TestCase):
         checks = "Failed pre-merge checks:\n- Linked Issues check:\nImplement the rest of UTM-790."
         self.assertEqual(agent_prompt(section("Prompt to fix all issues", f"{preamble}\n\n{finding}\n\n---\n\n{checks}")),
                          f"{preamble}\n\n{finding}")
-        event = review_event()
-        event["review"]["body"] = section("Prompt to fix all issues", f"{preamble}\n\n{checks}")
-        self.assertIsNone(event_job("pull_request_review", event))
+        for only_checks in (f"{preamble}\n\n{checks}", checks):
+            event = review_event()
+            event["review"]["body"] = section("Prompt to fix all issues", only_checks)
+            self.assertIsNone(event_job("pull_request_review", event))
 
     def test_summary_without_fix_prompt_does_not_start_work(self) -> None:
         event = review_event()
