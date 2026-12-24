@@ -1570,6 +1570,87 @@ class PRReviewStackTests(unittest.TestCase):
         self.assertTrue(latest["patch"])
         self.assertNotEqual(latest["patch"], first["patch"])
 
+    def port(self, **changes):
+        """#41 changed app.txt on staging and passed. #42 makes the same change on main, five lines higher up."""
+        lines = [f"line {number}" for number in range(40)]
+        text = lambda rows: "\n".join(rows) + "\n"
+        edited = [*lines[:20], "edited", *lines[21:]]
+        self.git(["checkout", "main"])
+        self.commit("app.txt", text(lines))
+        self.git(["checkout", "-b", "staging"])
+        self.commit("app.txt", text(["only on staging"] * 5 + lines))
+        staging = self.git(["rev-parse", "staging"])
+        self.git(["checkout", "-b", "source"])
+        self.commit("app.txt", text(["only on staging"] * 5 + edited))
+        source_head = self.git(["rev-parse", "source"])
+        self.git(["checkout", "-B", "pr2", "main"])
+        self.commit("app.txt", text(changes.get("ported", edited)))
+        self.publish()
+        self.git(["push", "origin", "staging", "source:refs/pull/41/head"])
+        self.pr["base"]["ref"], self.pr["body"] = "main", "production version of #41."
+        source = {"number": 41, "merged_at": changes.get("merged_at", "2026-12-24T06:57:24Z"),
+                  "base": {"ref": changes.get("base", "staging"), "sha": staging}, "head": {"sha": source_head}}
+        review = {"id": 700, "user": runner.CONFIG["pr_agent"], "html_url": f"https://github.com/{REPO}/pull/41#pullrequestreview-700",
+                  "body": runner.pr_agent_comment({}, REPO, changes.get("reviewed", source_head), 1, changes.get("findings", []), patch="other")}
+        github = self.github
+
+        def with_source(path):
+            if path == f"repos/{REPO}/pulls/41":
+                if changes.get("unreadable"):
+                    raise runner.urllib.error.HTTPError(path, 502, "bad gateway", {}, None)
+                return source
+            if path.startswith(f"repos/{REPO}/pulls/41/reviews?"):
+                return [review]
+            return github(path)
+
+        reads = patch.object(runner, "github", side_effect=with_source)
+        reads.start()
+        self.addCleanup(reads.stop)
+        return review
+
+    def test_port_of_a_passed_pr_skips_review_but_kas_review_still_runs(self):
+        source = self.port()
+        self.review()
+        self.assertEqual((self.calls, self.comments, self.dispatched), ([], [], []))
+        check = self.checks[-1][2]
+        self.assertEqual((check["conclusion"], check["output"]["title"], check["details_url"]),
+                         ("success", "diff unchanged since #41, review skipped · no findings", source["html_url"]))
+        self.review(command=True)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_push_that_changes_a_skipped_port_is_reviewed_in_full(self):
+        self.port()
+        self.review()
+        ported = self.git(["rev-parse", "pr2"])
+        self.commit("later.txt", "later\n")
+        self.publish()
+        self.review(previous=ported)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("+edited", self.calls[0]["diff"])
+        self.assertIn("+later", self.calls[0]["diff"])
+
+    def test_port_is_reviewed_when_the_source_does_not_vouch_for_it(self):
+        lines = [f"line {number}" for number in range(40)]
+        failing = [{"severity": "P1", "header": "Wrong line", "file": "app.txt", "lines": "21", "content": "wrong"}]
+        for name, changes in {"different diff": {"ported": [*lines[:20], "edited twice", *lines[21:]]},
+                              "failed review": {"findings": failing}, "older head reviewed": {"reviewed": "a" * 40},
+                              "not merged": {"merged_at": None}, "same target branch": {"base": "main"},
+                              "failed lookup": {"unreadable": True}}.items():
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self.port(**changes)
+                self.review()
+                self.assertEqual(len(self.calls), 1)
+                self.assertNotIn("pr_review_skipped", [event for event, _ in self.logs])
+
+    def test_portable_diff_keeps_the_blobs_of_a_binary_delta(self):
+        def diff(old, new, binary):
+            return f"diff --git a/x b/x\nindex {old * 40}..{new * 40} 100644\n".encode() + (
+                b"GIT binary patch\ndelta 5\nMc$_x\n" if binary else b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
+        self.assertEqual(runner.portable_diff(diff("1", "2", False)), runner.portable_diff(diff("3", "4", False)))
+        self.assertNotEqual(runner.portable_diff(diff("1", "2", True)), runner.portable_diff(diff("3", "4", True)))
+
 
 class FixPublicationTests(unittest.TestCase):
     def setUp(self):

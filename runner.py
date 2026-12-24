@@ -2448,15 +2448,46 @@ def pr_git(repo: str, checkout: Path):
     return git
 
 
-def merge_base_patch(repo: str, base: str, commit: str, checkout: Path) -> str:
-    """Identify the exact merge-base diff, including edited locations and blob identities."""
+def portable_diff(diff: bytes) -> bytes:
+    """Drop line positions and text blob ids, so the same edit matches on another branch. binary ids stay: their deltas depend on them."""
+    diff = re.sub(rb"(?m)^index [0-9a-f]+\.\.[0-9a-f]+((?: \d+)?)$(?!\nGIT binary patch)", rb"index\1", diff)
+    return re.sub(rb"(?m)^@@ -\d+((?:,\d+)?) \+\d+((?:,\d+)?) @@", rb"@@ -\1 +\2 @@", diff)
+
+
+def merge_base_patch(repo: str, base: str, commit: str, checkout: Path, *, portable: bool = False) -> str:
+    """Identify the exact merge-base diff, including edited locations and blob identities unless `portable`."""
     checkout.mkdir(exist_ok=True)
     git = pr_git(repo, checkout)
     if not (checkout / ".git").is_dir():
         git("init", "-q")
     git("fetch", "-q", "--depth=1", "--no-tags", f"https://github.com/{repo}.git", base, commit)
     diff = git("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", base, commit)
+    if portable:
+        diff = portable_diff(diff)
     return hashlib.sha256(diff).hexdigest() if diff else ""
+
+
+def passed_source(repo: str, pr: dict[str, Any], merge_base: str, checkout: Path) -> tuple[int, dict[str, Any]] | None:
+    """Find the PR this one ports: named in its description, merged into another branch, and passed by autokas with this diff."""
+    patch = None
+    numbers = dict.fromkeys(int(number) for number in re.findall(r"(?<![\w/])#(\d{1,9})\b", pr.get("body") or ""))
+    for number in list(numbers)[:3]:
+        try:
+            source = github(f"repos/{repo}/pulls/{number}")
+            if not source.get("merged_at") or source["base"]["ref"] == pr["base"]["ref"]:
+                continue
+            review = pr_agent_history(repo, number)[2]
+            head = source["head"]["sha"]
+            if not review or review["head"] != head or review_conclusion(review["findings"])[0] != "success":
+                continue
+            source_base = github(f"repos/{repo}/compare/{source['base']['sha']}...{head}?per_page=1")["merge_base_commit"]["sha"]
+            patch = patch or merge_base_patch(repo, merge_base, pr["head"]["sha"], checkout, portable=True)
+            if patch and patch == merge_base_patch(repo, source_base, head, checkout, portable=True):
+                return number, review
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            # an issue number, or a lookup that failed. the normal review still runs.
+            log("port_source_unavailable", repo=repo, pr=pr["number"], source=number, reason=type(error).__name__)
+    return None
 
 
 def checkout_pr_diff(repo: str, diff_base: str, head: str, checkout: Path) -> str:
@@ -2530,6 +2561,16 @@ def pr_review(job: dict[str, Any]) -> None:
                                     number=number, recover=not job.get("review_only"))
                 log("pr_review_skipped", repo=repo, pr=number, key=job["key"], head=head,
                     reviewed_head=latest["head"], round=latest.get("round"))
+                return
+            source = passed_source(repo, pr, merge_base, checkout) if job["kind"] == "pull_request" and not latest else None
+            if source:
+                conclusion, counts = review_conclusion(source[1]["findings"])
+                finish_review_check(repo, check, job["key"], conclusion,
+                                    f"diff unchanged since #{source[0]}, review skipped · {counts}",
+                                    details_url=source[1].get("html_url"), number=number,
+                                    recover=not job.get("review_only"))
+                log("pr_review_skipped", repo=repo, pr=number, key=job["key"], head=head,
+                    reviewed_head=source[1]["head"], source=source[0])
                 return
             round_ = max(job.get("round", 1), next_round)
             diff_base = merge_base
