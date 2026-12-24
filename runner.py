@@ -2480,6 +2480,9 @@ def passed_source(repo: str, pr: dict[str, Any], merge_base: str, checkout: Path
             head = source["head"]["sha"]
             if not review or review["head"] != head or review_conclusion(review["findings"])[0] != "success":
                 continue
+            # the check can still be red after a clean review, when earlier fixes are pending or unresolved.
+            if (latest_review_check(repo, head) or {}).get("conclusion") != "success":
+                continue
             source_base = github(f"repos/{repo}/compare/{source['base']['sha']}...{head}?per_page=1")["merge_base_commit"]["sha"]
             # a source retargeted after its review can hold changes that review never saw.
             if not review.get("patch") or review["patch"] != merge_base_patch(repo, source_base, head, checkout):

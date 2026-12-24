@@ -1603,6 +1603,10 @@ class PRReviewStackTests(unittest.TestCase):
                 return source
             if path.startswith(f"repos/{REPO}/pulls/41/reviews?"):
                 return [review]
+            if path.startswith(f"repos/{REPO}/commits/{source_head}/check-runs?"):
+                return {"check_runs": [{"id": 41, "name": runner.REVIEW_CHECK, "head_sha": source_head,
+                                        "app": {"slug": runner.CONFIG["github_app"]["name"]}, "status": "completed",
+                                        "conclusion": changes.get("check", "success")}]}
             return github(path)
 
         reads = patch.object(runner, "github", side_effect=with_source)
@@ -1653,7 +1657,7 @@ class PRReviewStackTests(unittest.TestCase):
         lines = [f"line {number}" for number in range(40)]
         failing = [{"severity": "P1", "header": "Wrong line", "file": "app.txt", "lines": "21", "content": "wrong"}]
         for name, changes in {"different diff": {"ported": [*lines[:20], "edited twice", *lines[21:]]},
-                              "failed review": {"findings": failing}, "older head reviewed": {"reviewed": "a" * 40},
+                              "failed review": {"findings": failing}, "red check": {"check": "failure"}, "older head reviewed": {"reviewed": "a" * 40},
                               "not merged": {"merged_at": None}, "same target branch": {"base": "main"},
                               "failed lookup": {"unreadable": True},
                               "retargeted after its review": {"patch": "reviewed against another base"}}.items():
