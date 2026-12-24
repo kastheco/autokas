@@ -161,7 +161,7 @@ PR_AGENT_IMAGE = with_runner_files(
 )
 
 PROMPT_SECTION = re.compile(
-    r"<summary>(?:<picture>.*?</picture>)?[^<]*(?P<heading>Prompt for AI Agents|Prompt to fix review comments)[^<]*</summary>\s*\n+"
+    r"<summary>(?:<picture>.*?</picture>)?[^<]*(?P<heading>Prompt for AI Agents|Prompt to fix (?:review comments|all issues|issues|issue))[^<]*</summary>\s*\n+"
     r"(?P<wrapped><dl>\s*<dd>\s*)?(?P<fence>`{3,})[^\n]*\n(?P<prompt>.*?)\n(?P=fence)\s*\n+"
     r"\s*(?(wrapped)</dd>\s*</dl>\s*)</details>",
     re.DOTALL | re.IGNORECASE,
@@ -692,8 +692,15 @@ def log(event: str, **fields: Any) -> None:
 def agent_prompt(body: str) -> str:
     """Extract only CodeRabbit's fenced agent prompt, never its shell examples."""
     matches = list(PROMPT_SECTION.finditer(body))
+    # a review's combined prompt already holds its single findings, inline ones included.
+    combined = [match for match in matches if match["heading"].lower() in {"prompt to fix all issues", "prompt to fix issues"}]
     individual = [match for match in matches if match["heading"].lower() == "prompt for ai agents"]
-    return "\n\n".join(match["prompt"].strip() for match in (individual or matches))
+    prompt = "\n\n".join(match["prompt"].strip() for match in (combined or individual or matches))
+    # pre-merge checks judge the PR's scope against its ticket. they aren't code findings, and following them grows the PR.
+    findings, checks, _ = prompt.partition("\nFailed pre-merge checks:")
+    if not checks:
+        return prompt
+    return findings.rstrip().removesuffix("---").rstrip() if "Review comment" in findings else ""
 
 
 def clean_review_head(body: str) -> str:
