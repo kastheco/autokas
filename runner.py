@@ -2648,12 +2648,24 @@ def shown_lines(diff: str, files: dict[str, tuple[str, str]]) -> dict[str, set[i
     """The new lines each file's hunks show the reviewer."""
     shown: dict[str, set[int]] = {}
     path = ""
-    for match in re.finditer(r"^(?:\+\+\+ (?:b/)?([^\t\n]*)|@@ -\S+ \+(\d+)(?:,(\d+))? @@)", diff, re.MULTILINE):
-        if match[2] is None:
-            path = match[1]
-        elif not files.get(path, ("", "hidden"))[1]:
-            start = int(match[2])
-            shown.setdefault(path, set()).update(range(start, start + int(match[3] or 1)))
+    old_left = new_left = 0
+    for line in diff.splitlines():
+        if old_left or new_left:
+            if line.startswith(" "):
+                old_left -= 1
+                new_left -= 1
+            elif line.startswith("-"):
+                old_left -= 1
+            elif line.startswith("+"):
+                new_left -= 1
+            continue  # backslash markers consume neither side.
+        if line.startswith("+++ "):
+            path = line[4:].split("\t", 1)[0].removeprefix("b/")
+        elif match := re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line):
+            old_left, new_left = int(match[2] or 1), int(match[4] or 1)
+            if not files.get(path, ("", "hidden"))[1]:
+                start = int(match[3])
+                shown.setdefault(path, set()).update(range(start, start + new_left))
     return shown
 
 
@@ -3223,9 +3235,9 @@ def proves(status: str, evidence: str, prior: dict[str, Any], shown: dict[str, s
         return False
     files = {prior["file"], *prior["files"]}
     cited = cited_lines(evidence, files | shown.keys())
-    if not cited and not re.search(r"\w[./]\w", evidence):
-        # it names no file, so its lines are in the finding's own one.
-        cited = [(prior["file"], int(number)) for number in re.findall(r"\blines?\s+(\d+)", evidence)]
+    if not cited and (bare := re.match(r"^lines?\s+(\d+)\b", evidence)) and not re.search(r"\w[./]\w", evidence):
+        # only a bare line reference can mean the finding's own file.
+        cited = [(prior["file"], int(bare[1]))]
     if any(path in prior["proof"] and (status == "never true" or path in prior["touched"]) for path, _ in cited):
         return True
     severe, unseen = prior["severity"] in ("P0", "P1"), any(prior["unseen"].values())
@@ -3286,6 +3298,8 @@ def settle_priors(findings: list[dict[str, Any]], priors: list[dict[str, Any]], 
             prior = None  # a second place under one ID is a finding of its own, or it's gone once the first is fixed.
         severe = prior and min(finding["severity"], prior["severity"]) in ("P0", "P1")
         if prior is None or (prior["closed"] and severe and not tag):
+            if prior and not prior["changed"] and not prior["seen"]:
+                finding = {**finding, "needs_person": True}
             kept.append(finding)
         elif prior["closed"] and not severe and not prior["changed"] and not prior["seen"]:
             log("closed_finding_dropped", key=key, severity=finding["severity"])

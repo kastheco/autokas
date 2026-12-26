@@ -1766,6 +1766,9 @@ class PRReviewStackTests(unittest.TestCase):
                  "F1 never-true: `rows.py`:50 keeps it\nF2 unresolved: rows.py:60 is still slow": False,
                  "F1 fixed: rows.py:50 keeps it\nF1 fixed: rows.py:51 does too": False, "F1 fixed: rows.py, line 50 keeps it": False,
                  "F1 fixed: parser.py, line 50 keeps it": True,
+                 "F1 fixed: Dockerfile line 50 keeps it": True,
+                 "F1 fixed: `Makefile` line 50 keeps it": True,
+                 "F1 fixed: unknown line 50 keeps it": True,
                  "": True, "all prior findings are fixed": True, "F1 fixed:": True, "F1 looks fixed: rows.py:50": True,
                  "F1 fixed: no evidence of the problem is visible": True, "F1 fixed: rows.py:500 keeps it": True,
                  "F1 fixed: other.py:50 keeps it": True, "F9 fixed: rows.py:50 keeps it": True,
@@ -1904,6 +1907,38 @@ class PRReviewStackTests(unittest.TestCase):
                     self.assertEqual([(finding["header"], finding.get("needs_person", False)) for finding in findings],
                                      [("Lost rows", not proven)] * kept)
                     self.assertEqual(closed, [])
+
+    def test_untagged_closed_severe_findings_wait_for_proof_before_another_fixer(self):
+        for severity in ("P0", "P1"):
+            for changed, verdict, waits in (
+                    (False, "", True),
+                    (False, "F1 unresolved: rows.py:500 drops rows", True),
+                    (False, "F1 fixed: rows.py:50 keeps rows", True),
+                    (False, "F1 unresolved: rows.py:50 drops rows", False),
+                    (True, "", False)):
+                with self.subTest(severity=severity, changed=changed, verdict=verdict):
+                    prior = {"severity": severity, "header": "Lost rows", "file": "rows.py", "lines": "50-50",
+                             "content": "drops rows", "id": "F1", "from": [777, 0], "closed": True,
+                             "changed": changed, "cut": False, "files": {}, "proof": set(), "unseen": {},
+                             "touched": set(), "elsewhere": set(), "reason": "", "tried": True}
+                    finding = {name: prior[name] for name in ("severity", "header", "file", "lines", "content")}
+                    findings, _ = runner.settle_priors([finding], [prior], {"prior_findings": verdict},
+                                                       {"rows.py": {50}}, "test", False)
+                    self.assertEqual(findings[0].get("needs_person", False), waits)
+                    body = runner.pr_agent_marker(HEAD, 1, findings)
+                    self.assertEqual(bool(runner.pr_agent_prompt(body)), not waits)
+
+    def test_added_header_text_cannot_move_later_hunks_to_another_file(self):
+        diff = ("--- a/docs/notes.md\n+++ b/docs/notes.md\n"
+                "@@ -1 +1,2 @@\n-old\n\\ No newline at end of file\n"
+                "+new\n+++ b/rows.py\n"
+                "@@ -498,0 +500 @@\n+more\n"
+                "--- a/rows.py\n+++ b/rows.py\n@@ -9 +9 @@\n-old\n+new\n"
+                "--- a/deleted.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n"
+                "--- a/hidden.py\n+++ b/hidden.py\n@@ -0,0 +1 @@\n+hidden\n")
+        files = {"docs/notes.md": ("modified", ""), "rows.py": ("modified", ""),
+                 "deleted.py": ("deleted", ""), "hidden.py": ("added", "filtered")}
+        self.assertEqual(runner.shown_lines(diff, files), {"docs/notes.md": {1, 2, 500}, "rows.py": {9}})
 
     def test_a_p0_that_was_closed_wrongly_comes_back(self):
         self.first_review(self.issue("[P0] Lost rows", 50))
