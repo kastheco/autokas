@@ -174,6 +174,33 @@ class FixRouteTests(unittest.TestCase):
                 self.assertEqual(self.route([finding("mail.py"), left_out], 2, cart, tried=[(701, 0)]),
                                  ("normal", "later round"))
 
+    def test_quick_requires_only_selected_p2_findings(self):
+        with patch.dict(runner.CONFIG["pr_review"], fix_severity="P3"):
+            for severities in (("P3",), ("P2", "P3"), ("P2",)):
+                with self.subTest(severities=severities):
+                    route = self.route([finding(f"{index}.py", severity=severity)
+                                        for index, severity in enumerate(severities)])
+                    self.assertEqual(route[0], "quick" if severities == ("P2",) else "normal")
+        self.assertEqual(self.route([finding(), finding("mail.py", severity="P3")])[0], "quick")
+
+    def test_comparison_at_file_limit_is_unavailable_history(self):
+        cart = [review(701, ROUND_1, 1, [finding()])]
+        for count in (299, 300):
+            def capped(call):
+                def run(target, *args):
+                    if "/compare/" in target:
+                        return {"files": [{"filename": f"{index}.py", "status": "modified"}
+                                          for index in range(count)]}
+                    return call(target, *args)
+                return run
+
+            with self.subTest(count=count):
+                self.assertEqual(self.route([finding("basket.py")], 2, cart, wrap=capped),
+                                 ("normal", "review history unavailable" if count == 300 else "later round"))
+                self.assertEqual("fix_history_unavailable" in [event for event, _ in self.logs], count == 300)
+                self.assertEqual(self.route([finding("basket.py", severity="P1")], 2, cart, wrap=capped),
+                                 ("deep", "P0 or P1 finding"))
+
     def test_quick_limit_comes_from_the_config(self):
         for routes, expected in (({"quick": {"max_findings": 1}}, "normal"), ({"quick": {"max_findings": 2}}, "quick"),
                                  ({"quick": {}}, "quick"), ({}, "quick")):
