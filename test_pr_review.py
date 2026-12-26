@@ -2454,6 +2454,18 @@ class PRReviewStackTests(unittest.TestCase):
         state = runner.pr_agent_review_state(self.comments[-1]["body"])
         self.assertEqual((state["restack"], self.open(state)), (True, [("P1", "Lost rows", "50-50", "unresolved")]))
 
+    def test_a_long_title_is_shown_whole_or_keeps_its_finding_open(self):
+        for size, expected in ((250, []), (3500, ["P2"])):
+            with self.subTest(size=size):
+                self.doCleanups()
+                self.setUp()
+                title = "Lost rows " + "x" * size
+                self.first_review(self.issue(f"[P2] {title}", 50))
+                self.commit("other.py", "other = 1\n")
+                notes, state = self.rereview(prior="F1 fixed: rows.py:50 keeps it")
+                self.assertEqual(notes[0]["header"] == title, not expected)
+                self.assertEqual([finding["severity"] for finding in state["findings"]], expected)
+
     def test_silence_or_a_failed_lookup_never_confirms_a_rejected_p1(self):
         finding = {"severity": "P1", "header": "Lost rows", "file": "rows.py", "lines": "50-50", "content": "drops rows"}
         self.commit("rows.py", self.rows())

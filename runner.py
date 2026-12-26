@@ -3160,12 +3160,12 @@ class PriorContext:
             shown = []
             for prior in group:
                 places = self.places(prior)
-                note = {"id": prior["id"], "severity": prior["severity"], "header": utf8_cut(prior["header"], 200),
+                note = {"id": prior["id"], "severity": prior["severity"], "header": "",
                         "file": prior["file"], "lines": prior["lines"]}
-                for name, value in (("content", prior["content"]), ("fixer_reason", prior["reason"])):
+                for name, value in (("header", prior["header"]), ("content", prior["content"]), ("fixer_reason", prior["reason"])):
                     if value:
                         note[name] = value if len(value.encode()) <= limit else utf8_cut(value, limit) + " (cut)"
-                        prior["cut"] = prior["cut"] or (name == "content" and note[name] != value)
+                        prior["cut"] = prior["cut"] or (name != "fixer_reason" and note[name] != value)
                 if closed:
                     note["closed"] = True
                 note.update(files=prior["files"], changed=prior["changed"])
