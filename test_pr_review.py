@@ -1882,6 +1882,9 @@ class PRReviewStackTests(unittest.TestCase):
         self.assertEqual([(finding["file"], finding["header"], finding["prior"]) for finding in state["findings"]], [
             ("pages.py", "Last row lost", "unresolved"), ("data/rows.csv", "Missing data", "unresolved"),
             ("table.py", "Slow loop", "unresolved")])
+        self.commit("other.py", "other = 1\n")
+        _, state = self.rereview(prior="F1 fixed: pages.py:5 keeps it\nF3 fixed: table.py:50 keeps it")
+        self.assertEqual(self.open(state), [("P2", "Missing data", "1-1", "unresolved")])
 
     def test_code_that_is_cut_says_so_and_keeps_its_finding_open(self):
         self.commit("wide.py", f"value = 1  # {'x' * 700}\nother = '{'y' * 3000}'\n" + "pad = 1\n" * 200)
@@ -2088,7 +2091,7 @@ class PRReviewStackTests(unittest.TestCase):
                  ("(web/rows.py:50)", True, False), ("((web/rows.py:50))", True, False),
                  ("(`web/rows.py`:50)", True, False), ("(rows.py:50)", False, False),
                  ("(rows.py:50)", True, True), ("(other/web/rows.py:50)", True, True),
-                 ("rows.py:50", True, True), ("api/rows.py:50", True, False),
+                 ("rows.py:50", True, True), ("api/rows.py:50", True, True),
                  ("other/web/rows.py:50", True, True), ("line 50", True, False))
         for citation, both, kept in cases:
             with self.subTest(citation=citation, both=both):
@@ -2108,6 +2111,20 @@ class PRReviewStackTests(unittest.TestCase):
                 _, state = self.rereview(prior=f"F1 fixed: {citation} keeps it")
                 self.assertEqual(self.open(state), [("P2", "Lost rows", "50-50", "unresolved")] * kept
                                  + [("P3", "Slow loop", "50-50", "unresolved")] * both)
+
+    def test_unrelated_shown_files_cannot_close_another_finding(self):
+        for status in ("fixed", "never true"):
+            with self.subTest(status=status):
+                self.doCleanups()
+                self.setUp()
+                self.commit("api.py", "value = 1\n")
+                self.first_review(self.issue("[P2] Lost rows", 50),
+                                  self.issue("[P3] Bad value", 1, file="api.py"))
+                self.commit("api.py", "value = 2\n")
+                notes, state = self.rereview(prior=f"F1 {status}: api.py:1 keeps it\nF2 fixed: api.py:1 is right")
+                self.assertNotIn("api.py", notes[0]["files"])
+                self.assertEqual(self.open(state), [("P2", "Lost rows", "50-50", "unresolved")])
+                self.assertEqual(state["closed"], [[777, 1]])
 
     def test_parentheses_in_filenames_are_not_citation_punctuation(self):
         for path in ("(web)/rows.py", "web/(views)/rows.py", "web/rows(old).py",

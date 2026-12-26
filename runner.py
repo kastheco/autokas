@@ -3190,8 +3190,8 @@ def add_review_context(env: dict[str, str], repo: str, checkout: Path, head: str
 
 
 def proves(status: str, evidence: str, prior: dict[str, Any], shown: dict[str, set[int]], restack: bool) -> bool:
-    """Whether a verdict's evidence is something the reviewer was given: a file only git knows, by name, or a line it was
-    shown when nothing about the finding was cut or can't be shown."""
+    """Whether a verdict cites git-known proof or a shown line in a file associated with this finding,
+    when none of its required context was cut or can't be shown."""
     if prior["cut"]:
         return False
     severe = prior["severity"] in ("P0", "P1")
@@ -3220,6 +3220,7 @@ def proves(status: str, evidence: str, prior: dict[str, Any], shown: dict[str, s
     by_name = {}
     for path in shown:
         by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+    shown = {path: shown[path] for path in shown.keys() & {prior["file"], *prior["files"]}}
     if status == "fixed" and unseen:
         shown = {path: shown[path] for path in shown.keys() & prior["touched"]}
     if rejected_fix:
