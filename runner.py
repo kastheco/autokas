@@ -2648,7 +2648,7 @@ def shown_lines(diff: str, files: dict[str, tuple[str, str]]) -> dict[str, set[i
     """The new lines each file's hunks show the reviewer."""
     shown: dict[str, set[int]] = {}
     path = ""
-    for match in re.finditer(r"^(?:\+\+\+ b/([^\t\n]*)|@@ -\S+ \+(\d+)(?:,(\d+))? @@)", diff, re.MULTILINE):
+    for match in re.finditer(r"^(?:\+\+\+ (?:b/)?([^\t\n]*)|@@ -\S+ \+(\d+)(?:,(\d+))? @@)", diff, re.MULTILINE):
         if match[2] is None:
             path = match[1]
         elif not files.get(path, ("", "hidden"))[1]:
@@ -2734,10 +2734,12 @@ def enclosing_function(lines: list[str], at: int) -> tuple[int, int, str] | None
     return unnamed
 
 
-def named_files(text: str, known: dict[str, list[str]], changed: dict[str, tuple[str, str]], own: str) -> tuple[list[str], str, list[str]]:
+def named_files(text: str, known: dict[str, list[str]], changed: dict[str, tuple[str, str]], own: str,
+                renamed: dict[str, str]) -> tuple[list[str], str, list[str]]:
     """The files a text names by path, folder or file name, and the text without them. `known` holds paths by file name.
     a folder means the files in it that the PR changes. a name several files share means one the PR changes, or the closest
-    to `own`. for a lockfile or an asset it's the one beside `own`, or above it. a path nobody knows is returned too."""
+    to `own`. for a lockfile or an asset it's the one beside `own`, or above it. an old name in `renamed` means the file as
+    it's called now. a path nobody knows is returned too."""
     found: list[str] = []
     inside: list[str] = []
 
@@ -2746,10 +2748,11 @@ def named_files(text: str, known: dict[str, list[str]], changed: dict[str, tuple
         if token.count("(") > token.count(")"):
             token = token.lstrip("(")
         name = token.rsplit("/", 1)[-1]
-        paths = [path for path in known.get(name, ()) if path == token or path.endswith("/" + token)]
+        paths = [path for path in [*known.get(name, ()), *renamed] if path == token or path.endswith("/" + token)]
         if not paths:
             folder = "/" in token or text[match.end():match.end() + 1] == "/"
-            paths = [path for path, (_, hidden) in changed.items() if folder and not hidden and f"/{token}/" in f"/{path}"]
+            paths = [now for path, now in {**dict(zip(changed, changed)), **renamed}.items()
+                     if folder and f"/{token}/" in f"/{path}" and not changed.get(now, ("", "hidden"))[1]]
             if paths:
                 inside.extend(paths)
                 return " "
@@ -2763,14 +2766,15 @@ def named_files(text: str, known: dict[str, list[str]], changed: dict[str, tuple
             beside = [path for path in paths if own.startswith(path.removesuffix(name))]
             if beside and any(changed.get(path, ("", ""))[1] for path in paths):
                 paths = [max(beside, key=len)]
-            paths = [path for path in paths if path in changed] or paths
+            paths = [path for path in paths if path in changed or path in renamed] or paths
             shared = {path: len(os.path.commonprefix([path, own])) for path in paths}
             paths = [path for path in paths if shared[path] == max(shared.values())][:3]
         found.extend([token] if token in paths else paths)
         return " "
 
     rest = re.sub(r"[\w@.+\-/\[\]()~]*[\w)]", take, text)
-    return list(dict.fromkeys(found)), rest, [path for path in dict.fromkeys(inside) if path not in found]
+    found = list(dict.fromkeys(renamed.get(path, path) for path in found))
+    return found, rest, [path for path in dict.fromkeys(inside) if path not in found]
 
 
 def code_names(text: str) -> list[str]:
@@ -2853,12 +2857,12 @@ def prior_findings(repo: str, number: int, history: dict[str, dict[str, Any]], l
             review = review["replaced"]
     reviews.sort(key=lambda review: review["comment"] or 0, reverse=True)
     reasons = {}
-    outcomes_uncertain = False
+    unread = False
     if any(review["findings"] for review in reviews):
         try:
             reasons = fixer_reasons(repo, number, reviews)
         except Exception as error:
-            outcomes_uncertain = True
+            unread = True
             log("fix_outcomes_uncertain", repo=repo, pr=number, reason=type(error).__name__)
 
     def first_raised(review: dict[str, Any], index: int, finding: dict[str, Any]) -> tuple[Any, ...]:
@@ -2870,9 +2874,11 @@ def prior_findings(repo: str, number: int, history: dict[str, dict[str, Any]], l
     settled = {tuple(first) for review in reviews for first in review.get("closed", [])}
     for review in reviews:
         for index, finding in enumerate(review["findings"]):
-            entry = newest.setdefault(first_raised(review, index, finding), {"finding": finding, "review": review, "reason": None})
+            entry = newest.setdefault(first_raised(review, index, finding),
+                                      {"finding": finding, "review": review, "reason": None, "rejected_at": None})
             if entry["reason"] is None:
                 entry["reason"] = reasons.get((review["comment"], index))
+                entry["rejected_at"] = review["head"] if entry["reason"] else None
     sources = [(reviewed, previous or [])]
     if latest and latest["findings"] and latest["comment"] != reviewed.get("comment"):
         # a review of the whole PR follows no earlier one, and a force-push can go back to before the latest review.
@@ -2881,37 +2887,34 @@ def prior_findings(repo: str, number: int, history: dict[str, dict[str, Any]], l
     for review, findings in sources:
         for index, finding in enumerate(findings):
             first = first_raised(review, index, finding)
-            entry = newest.pop(first, {"reason": None})
+            entry = newest.pop(first, {"reason": None, "rejected_at": None})
             if any(tuple(prior["from"]) == first for prior in priors):
                 continue
             own = reasons.get((review.get("comment"), index))
             # raised again after a rejection means open, but the reviewer should still know the earlier reason.
-            priors.append({**finding, "from": list(first), "reviewed": review.get("head"),
+            priors.append({**finding, "from": list(first), "reviewed": review.get("head"), "rejected_at": entry["rejected_at"],
                            "reason": (entry["reason"] or "") if own is None else own,
                            "closed": bool(own) and finding["severity"] not in ("P0", "P1"),
                            "tried": (tried and review is reviewed) or entry["reason"] is not None or bool(finding.get("needs_person"))})
     for first, entry in newest.items():
         finding, review = entry["finding"], entry["review"]
-        if not entry["reason"] and not (outcomes_uncertain and finding["severity"] in ("P0", "P1")):
-            continue
-        closed = (finding["severity"] not in ("P0", "P1") or first in settled
-                  or bool(settled_review(repo, review, exclude_check=check)))
-        if not entry["reason"] and closed:
+        severe = finding["severity"] in ("P0", "P1")
+        # when the outcomes can't be read, an unsettled P0 or P1 could be a rejected one, so it's judged again.
+        if not entry["reason"] and not (unread and severe and first not in settled):
             continue
         twin = next((prior for prior in priors if alike(prior, finding)), None)
         if twin:
             # reviews from before `from` was recorded only tell by the place and title.
             twin["reason"] = twin["reason"] or entry["reason"] or ""
             continue
-        # lower-severity rejections still need their code compared after they leave the latest review.
-        compare = not closed or finding["severity"] in ("P2", "P3")
-        priors.append({**finding, "from": list(first), "reviewed": review["head"] if compare else None,
+        closed = not severe or first in settled or bool(settled_review(repo, review, exclude_check=check))
+        priors.append({**finding, "from": list(first), "reviewed": review["head"], "rejected_at": entry["rejected_at"],
                        "reason": entry["reason"] or "", "closed": closed, "tried": True})
     priors.sort(key=lambda prior: (prior["closed"], prior["severity"]))
     heads = {review["comment"]: review["head"] for review in reviews}
     for position, prior in enumerate(priors, 1):
-        prior["raised_at"] = heads.get(prior["from"][0])
-        prior.update(id=f"F{position}", changed=False, cut=False, files={}, unseen={}, proof={}, touched=set(), review_touched=set())
+        prior.update(id=f"F{position}", raised_at=heads.get(prior["from"][0]), changed=False, cut=False, files={}, unseen={},
+                     proof=set(), touched=set())
     return priors
 
 
@@ -2937,7 +2940,7 @@ class PriorContext:
         for path in {**self.sizes, **whole}:
             self.known.setdefault(path.rsplit("/", 1)[-1], []).append(path)
         self.texts: dict[tuple[str, str], list[str] | None] = {}
-        self.changes: dict[str, tuple[dict[str, str | None], set[str]] | None] = {}
+        self.changes: dict[str | None, tuple[dict[str, str | None], set[str]] | None] = {None: None}
         self.shown: dict[str, dict[int, str]] = {}
         self.defined: dict[str, dict[str, list[tuple[int, str]]]] = {}
 
@@ -2956,7 +2959,7 @@ class PriorContext:
                                         blob.decode("utf-8", errors="replace").removesuffix("\n").split("\n"))
         return self.texts[commit, path]
 
-    def since(self, commit: str) -> tuple[dict[str, str | None], set[str]] | None:
+    def since(self, commit: str | None) -> tuple[dict[str, str | None], set[str]] | None:
         """Where the files changed since a commit are now, and every path that changed. None when that commit is gone."""
         if commit not in self.changes:
             self.changes[commit] = None
@@ -2995,13 +2998,14 @@ class PriorContext:
         ones nobody can show, and whether that keeps the finding open, and `proof`, where a name is enough."""
         since, own = self.since(prior["reviewed"]), prior["file"]
         moved, touched = since or ({}, set())
-        first = self.since(prior["raised_at"]) if prior.get("raised_at") else since
-        prior["touched"] = first[1] if first else set(self.sizes)
-        prior["review_touched"] = touched
+        raised = self.since(prior["raised_at"]) or (moved, touched)
+        prior["touched"] = (self.since(prior["rejected_at"]) or raised)[1]
+        # the text can name a file as it was called back then.
+        renamed = {old: new for old, new in {**moved, **raised[0]}.items() if new not in (None, old)}
         now = moved.get(own, own)
         lines, before = self.text(self.head, now), self.text(prior["reviewed"], own) if since else None
         text = f"{prior['header']}\n{prior['content']}"
-        named, rest, loose = named_files(text, self.known, self.whole, own)
+        named, rest, loose = named_files(text, self.known, self.whole, own, renamed)
         names = code_names(rest)
         needed: list[tuple[str, range]] = []
         helpful: list[tuple[str, range]] = []
@@ -3037,10 +3041,11 @@ class PriorContext:
             content = self.text(self.head, path)
             folder, _, name = path.rpartition("/")
             # every folder can have a lockfile of that name. without its folder it's the one beside the finding, or above it.
-            far = bool(hidden) and path != now and not own.startswith(path.removesuffix(name)) and f"{folder.rpartition('/')[2]}/{name}" not in text
+            readable = hidden in ("", "no text change")
+            far = not readable and path != now and not own.startswith(path.removesuffix(name)) and f"{folder.rpartition('/')[2]}/{name}" not in text
             if not there:
                 fact = ("deleted by this PR" if what == "deleted" else
-                        "deleted since this finding" if path in moved else "not in the repository")
+                        "deleted since this finding" if path in prior["touched"] else "not in the repository")
             else:
                 fact = f"{what} by this PR" if what else "in the repository, not changed by this PR"
                 if far:
@@ -3050,13 +3055,13 @@ class PriorContext:
                 if far or content is None:
                     prior["unseen"][path] = bool(what) or path == now or path in touched
             prior["files"][path] = fact
-            if not far and ((there and (what or path in touched) and (content is None or hidden)) or (not there and path in moved)):
-                prior["proof"][path] = path in touched
+            if not far and (content is None or hidden) and (path in prior["touched"] or (there and what)):
+                prior["proof"].add(path)
             prior["changed"] = prior["changed"] or (path != now and not far and path in touched)
             if far or content is None or path == now:
                 continue
             defines = any(name in self.names(path) for name in names)
-            if what and not hidden and (len(content) <= 400 or not defines):
+            if what and readable and (len(content) <= 400 or not defines):
                 needed.append((path, range(1, len(content) + 1)))
             elif not defines:
                 # an unchanged file or a lockfile helps with what the finding mentions.
@@ -3068,8 +3073,9 @@ class PriorContext:
                 prior["changed"] = prior["changed"] or path in touched
                 helpful.append((path, range(1, len(self.text(self.head, path) or []) + 1)))
         for cited in list(re.finditer(r"([\w@.+\-/\[\]()~]+):(\d+)(?:-(\d+))?", prior["reason"]))[:6]:
-            for path in named_files(cited[1], self.known, self.whole, own)[0]:
+            for path in named_files(cited[1], self.known, self.whole, own, renamed)[0]:
                 helpful.append((path, range(int(cited[2]) - 5, int(cited[3] or cited[2]) + 6)))
+                prior["files"].setdefault(path, "named by the fixer")
                 prior["changed"] = prior["changed"] or path in touched
         others = [path for path, (_, hidden) in self.whole.items() if not hidden and path not in files]
         for name in names:
@@ -3083,7 +3089,7 @@ class PriorContext:
         needed += homes
         prior["files"].update((path, "has the function this was in") for path, _ in homes)
         if homes and own not in self.sizes:
-            prior["proof"].pop(own, None)  # the file is gone, but its code isn't.
+            prior["proof"].discard(own)  # the file is gone, but its code isn't.
             if len(homes) == 1:
                 path, block = homes[0]
                 prior.update(file=path, lines=f"{block[0]}-{block[-1]}")
@@ -3093,9 +3099,10 @@ class PriorContext:
             if word not in names:
                 plain += self.spots(word, files, "function")
                 found = self.spots(word, others, "function")
-                if len(found) <= 4:
+                if len(found) == 1 and "test" not in found[0][0]:  # tests have many helpers with an ordinary word as their name.
                     plain += found
-                    prior["files"].update((path, f"{self.whole[path][0]} by this PR") for path, _ in found if path not in prior["files"])
+                    prior["files"].setdefault(found[0][0], f"{self.whole[found[0][0]][0]} by this PR")
+                helpful += found if len(found) <= 4 else []
         return needed, plain, helpful
 
     def show(self, path: str, wanted: range) -> bool:
@@ -3140,7 +3147,7 @@ class PriorContext:
             limit = min(3000, max(300, self.room // (2 * len(group) or 1)))
             shown = []
             for prior in group:
-                places = self.places(prior) if prior["reviewed"] else ([], [], [])
+                places = self.places(prior)
                 note = {"id": prior["id"], "severity": prior["severity"], "header": utf8_cut(prior["header"], 200),
                         "file": prior["file"], "lines": prior["lines"]}
                 for name, value in (("content", prior["content"]), ("fixer_reason", prior["reason"])):
@@ -3149,8 +3156,7 @@ class PriorContext:
                         prior["cut"] = prior["cut"] or (name == "content" and note[name] != value)
                 if closed:
                     note["closed"] = True
-                if prior["reviewed"]:
-                    note.update(files=prior["files"], changed=prior["changed"])
+                note.update(files=prior["files"], changed=prior["changed"])
                 size = len(json.dumps(note, indent=0)) + 100
                 if size > self.room:
                     prior["cut"] = True
@@ -3165,6 +3171,9 @@ class PriorContext:
             for prior, note, _ in shown:
                 if prior["cut"]:
                     note["cut"] = "not all of its text or code fits here"
+        about = {prior["file"] for prior in priors if not prior["closed"]}
+        for prior in priors:
+            prior["elsewhere"] = prior["touched"] - about  # where a fix can be too, but not in code another finding is about.
         return notes
 
 
@@ -3195,59 +3204,40 @@ def add_review_context(env: dict[str, str], repo: str, checkout: Path, head: str
     return shown
 
 
+def cited_lines(evidence: str, paths: set[str]) -> list[tuple[str, int]]:
+    """The files a text names, each with the line behind it, or 0. it looks for the known `paths`, so brackets around one or
+    a space in it don't matter. a bare file name counts when only one path has it. a longer path with the same end doesn't,
+    and neither does an ordinary word that's also a file name."""
+    names = [path.rsplit("/", 1)[-1] for path in paths]
+    spelled = {name: path for name, path in zip(names, paths) if names.count(name) == 1} | {path: path for path in paths}
+    known = "|".join(map(re.escape, sorted(spelled, key=len, reverse=True)))
+    return [(spelled[match[1]], int(match[2] or 0)) for match in re.finditer(
+        rf"(?<![\w@./$+~%)\]-])(?:\.?/)?({known})(?![\w@/$+~%-]|\.\w)`?(?:(?::|,?\s+lines?\s+)(\d+))?", evidence)
+        if match[2] or "." in match[1] or "/" in match[1]]
+
+
 def proves(status: str, evidence: str, prior: dict[str, Any], shown: dict[str, set[int]], restack: bool) -> bool:
-    """Whether a verdict cites git-known proof or a shown line in a file associated with this finding,
-    when none of its required context was cut or can't be shown."""
+    """Whether a verdict names something the reviewer was given: a file only git knows, or a line it was shown. nothing is
+    proven when a part of the finding was cut."""
     if prior["cut"]:
         return False
-    severe = prior["severity"] in ("P0", "P1")
-    rejected_fix = status == "fixed" and severe and prior["reason"]
-    by_name: dict[str, list[str]] = {}
-    for path in prior["files"].keys() | prior["proof"].keys() | shown.keys():
-        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
-    for match in re.finditer(r"[\w@.+\-/\[\]()~]*[\w)]", evidence):
-        path = match[0]
-        while path.startswith("(") and path.count("(") > path.count(")"):
-            path = path[1:]
-        while path.endswith(")") and path.count(")") > path.count("("):
-            path = path[:-1]
-        if "/" not in path:
-            paths = by_name.get(path, [])
-            if len(paths) != 1:
-                continue
-            path = paths[0]
-        if (path in prior["proof"] and (status == "never true" or prior["proof"][path])
-                and (not rejected_fix or path in prior["review_touched"])):
-            return True
+    files = {prior["file"], *prior["files"]}
+    cited = cited_lines(evidence, files | shown.keys())
+    if not cited and not re.search(r"\w[./]\w", evidence):
+        # it names no file, so its lines are in the finding's own one.
+        cited = [(prior["file"], int(number)) for number in re.findall(r"\blines?\s+(\d+)", evidence)]
+    if any(path in prior["proof"] and (status == "never true" or path in prior["touched"]) for path, _ in cited):
+        return True
+    severe, unseen = prior["severity"] in ("P0", "P1"), any(prior["unseen"].values())
     # a restack review runs on a smaller model, which believes a wrong rejection too easily.
-    unseen = any(prior["unseen"].values())
     if (unseen and status != "fixed") or (restack and severe and status == "never true"):
         return False
-    by_name = {}
-    for path in shown:
-        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
-    shown = {path: shown[path] for path in shown.keys() & {prior["file"], *prior["files"]}}
-    if status == "fixed" and unseen:
-        shown = {path: shown[path] for path in shown.keys() & prior["touched"]}
-    if rejected_fix:
-        # only a change after the applicable review can fix a rejected finding.
-        shown = {path: shown[path] for path in shown.keys() & prior["review_touched"]}
-    for match in re.finditer(r"([\w@.+\-/\[\]()~]+)`?:(\d+)", evidence):
-        path, number = match[1], int(match[2])
-        # exact filenames take precedence over unmatched citation parentheses.
-        while (path not in shown and path not in by_name
-               and path.startswith("(") and path.count("(") > path.count(")")):
-            path = path[1:]
-        if "/" not in path:
-            paths = by_name.get(path, [])
-            if len(paths) != 1:
-                continue
-            path = paths[0]
-        if number in shown.get(path, set()):
-            return True
-    if any(int(match[1]) in shown.get(prior["file"], set()) for match in re.finditer(r"\blines?\s+(\d+)", evidence)):
-        return True
-    return False
+    if status == "fixed":
+        files |= prior["elsewhere"]
+        if unseen or (severe and prior["reason"]):
+            # part of it can't be shown, or a fixer called it false. so only a change since then can have fixed it.
+            files &= prior["touched"]
+    return any(path in files and line in shown.get(path, ()) for path, line in cited)
 
 
 def settle_priors(findings: list[dict[str, Any]], priors: list[dict[str, Any]], review: dict[str, Any],
@@ -3262,21 +3252,27 @@ def settle_priors(findings: list[dict[str, Any]], priors: list[dict[str, Any]], 
     for match in PRIOR_VERDICT.finditer("\n".join(map(str, text)) if isinstance(text, list) else str(text)):
         verdicts.setdefault(match[1].upper(), []).append(
             (match[2].lower().replace("-", " "), " ".join(match[3].split())))
-    kept, raised = [], {}
+    for prior in priors:
+        given = verdicts.get(prior["id"], [("", "")])
+        # when it's judged twice, both have to say the same and prove it.
+        proven = len({status for status, _ in given}) == 1 and all(proves(*verdict, prior, shown, restack) for verdict in given)
+        prior.update(status=given[0][0], evidence=given[0][1], proven=proven, seen=proven and given[0][0] in ("unresolved", "partial"))
+    kept, raised = [], set()
 
-    def reopen(finding: dict[str, Any], prior: dict[str, Any], status: str) -> None:
+    def reopen(finding: dict[str, Any], prior: dict[str, Any]) -> None:
         # the first text stays. what the reviewer writes now can be about half of it, or about another bug.
         content, now = prior["content"], finding["content"]
         if now != content:
             now = now if title_words(finding) == title_words(prior) else f"{finding['header']}: {now}"
             content = content.split(LATEST_TEXT)[0] + LATEST_TEXT + now
         finding = {**finding, "severity": min(finding["severity"], prior["severity"]), "header": prior["header"], "content": content,
-                   "prior": "partial" if status == "partial" else "unresolved", "from": prior["from"]}
-        if prior["tried"] and not prior["changed"] and (prior["cut"] or prior["unseen"]):
-            # a fixer had its turn, and no reviewer can tell. another round would only repeat this one.
+                   "prior": "partial" if prior["status"] == "partial" else "unresolved", "from": prior["from"]}
+        if not prior["changed"] and (prior["tried"] and (prior["cut"] or prior["unseen"])
+                                     or not prior["seen"] and (prior["closed"] or prior.get("needs_person"))):
+            # a fixer had its turn, and the reviewer can't tell or only claims it. another round would only repeat this one.
             finding["needs_person"] = True
         kept.append(finding)
-        raised[prior["id"]] = status
+        raised.add(prior["id"])
 
     for finding in findings:
         tag = PRIOR_TAG.match(finding["header"])
@@ -3288,36 +3284,30 @@ def settle_priors(findings: list[dict[str, Any]], priors: list[dict[str, Any]], 
                 prior = None  # it's about something else, so it can't take the earlier one's place.
         if prior and prior["id"] in raised:
             prior = None  # a second place under one ID is a finding of its own, or it's gone once the first is fixed.
-        severe = finding["severity"] in ("P0", "P1")
+        severe = prior and min(finding["severity"], prior["severity"]) in ("P0", "P1")
         if prior is None or (prior["closed"] and severe and not tag):
             kept.append(finding)
-            continue
-        given = verdicts.get(prior["id"], [])
-        status, evidence = given[0] if given else ("", "")
-        proven = len(given) == 1 and proves(status, evidence, prior, shown, restack)
-        if prior["closed"] and not prior["changed"] and not (proven and status in ("unresolved", "partial")):
+        elif prior["closed"] and not severe and not prior["changed"] and not prior["seen"]:
             log("closed_finding_dropped", key=key, severity=finding["severity"])
-            continue
-        reopen(finding, prior, status)
+        else:
+            reopen(finding, prior)
     closed, report = [], []
     for prior in priors:
-        given = verdicts.get(prior["id"], [])
-        status, evidence = given[0] if given else ("", "")
+        status, evidence, still = prior["status"], prior["evidence"], prior["status"] in ("unresolved", "partial")
         if prior["id"] not in raised:
-            proven = len(given) == 1 and proves(status, evidence, prior, shown, restack)
-            if prior["closed"] and not (proven and status in ("unresolved", "partial")):
+            # a closed one stays closed, unless the reviewer still sees it. a P0 or P1 comes back even without proof.
+            if prior["closed"] and not (prior["seen"] or still and prior["severity"] in ("P0", "P1")):
                 continue
-            if not prior["closed"] and proven and status in ("fixed", "never true"):
+            if prior["proven"] and not still:
                 closed.append(prior["from"])
                 report.append(f"{prior['header']}: {status}, {evidence}")
                 continue
-            reopen({name: prior[name] for name in ("severity", "header", "file", "lines", "content")}, prior, status)
+            reopen({name: prior[name] for name in ("severity", "header", "file", "lines", "content")}, prior)
         if status in ("fixed", "never true"):
             log("prior_finding_kept", key=key, severity=prior["severity"], verdict=status, cut=prior["cut"])
             evidence = f"the reviewer called it {status}, but " + (
                 "couldn't be shown all of it" if prior["cut"] or prior["unseen"] else "didn't prove it")
-        report.append(f"{prior['header']}: " + ("partial" if raised[prior["id"]] == "partial" else "unresolved")
-                      + f", {evidence or 'the reviewer gave no verdict'}")
+        report.append(f"{prior['header']}: {'partial' if status == 'partial' else 'unresolved'}, {evidence or 'the reviewer gave no verdict'}")
     review["prior_findings"] = "\n".join(report)
     return kept, closed
 
@@ -3466,9 +3456,7 @@ def pr_review(job: dict[str, Any]) -> None:
             diff_file.write_text(diff)
             env = pr_agent_env(home, job.get("instructions", ""), model=model)
             priors = prior_findings(repo, number, reviews, latest, reviewed, previous_findings, job["kind"] == "fix", check)
-            shown = shown_lines(diff, scoped)
-            for path, lines in add_review_context(env, repo, checkout, head, whole, scoped, priors, scope).items():
-                shown.setdefault(path, set()).update(lines)
+            shown = add_review_context(env, repo, checkout, head, whole, scoped, priors, scope)
             log("pr_review_started", repo=repo, pr=number, key=job["key"], head=head,
                 model=model, thinking=CONFIG["pr_review"]["thinking"], round=round_)
             review_started = True
@@ -3498,6 +3486,10 @@ def pr_review(job: dict[str, Any]) -> None:
                     detail=pr_agent_failure_detail(result.stdout, result.stderr, env["OPENAI__KEY"]))
                 raise RuntimeError("PR-Agent wrote invalid structured output")
             rendered = structured_review.get("review") if isinstance(structured_review.get("review"), dict) else {}
+            if "returning full diff" in result.stdout:
+                # PR-Agent cuts a diff that's too big without telling which parts. then only the lines given above count.
+                for path, lines in shown_lines(diff, scoped).items():
+                    shown.setdefault(path, set()).update(lines)
             findings, closed = settle_priors(pr_agent_findings(structured_review), priors, rendered, shown, job["key"], restack)
         current = github(f"repos/{repo}/pulls/{number}")
         if current["state"] != "open" or current["head"]["sha"] != head:

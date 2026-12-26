@@ -1239,6 +1239,8 @@ class PRReviewRunTests(unittest.TestCase):
 
 
 class PRReviewStackTests(unittest.TestCase):
+    pruned = False  # whether PR-Agent had to cut the diff.
+
     def setUp(self):
         self.smoke = GitOmpSmoke("main")
         self.addCleanup(self.smoke.close)
@@ -1337,7 +1339,7 @@ class PRReviewStackTests(unittest.TestCase):
                            "env": kwargs["env"], "instructions": kwargs["env"]["PR_REVIEWER__EXTRA_INSTRUCTIONS"]})
         Path(args[args.index("--output") + 1]).write_text("## PR Reviewer Guide\nP1 Wrong lookup")
         Path(args[args.index("--json-output") + 1]).write_text(json.dumps({"review": self.answer}))
-        return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, "" if self.pruned else "Tokens: 9, total tokens under limit: 99, returning full diff.", "")
 
     def review(self, previous=None, command=False):
         if command:
@@ -1762,6 +1764,8 @@ class PRReviewStackTests(unittest.TestCase):
     def test_a_finding_only_closes_on_one_proven_verdict(self):
         cases = {"F1 fixed: rows.py:50 keeps the row": False, "- **F1**: never true - line 50 always kept it": False,
                  "F1 never-true: `rows.py`:50 keeps it\nF2 unresolved: rows.py:60 is still slow": False,
+                 "F1 fixed: rows.py:50 keeps it\nF1 fixed: rows.py:51 does too": False, "F1 fixed: rows.py, line 50 keeps it": False,
+                 "F1 fixed: parser.py, line 50 keeps it": True,
                  "": True, "all prior findings are fixed": True, "F1 fixed:": True, "F1 looks fixed: rows.py:50": True,
                  "F1 fixed: no evidence of the problem is visible": True, "F1 fixed: rows.py:500 keeps it": True,
                  "F1 fixed: other.py:50 keeps it": True, "F9 fixed: rows.py:50 keeps it": True,
@@ -1877,25 +1881,110 @@ class PRReviewStackTests(unittest.TestCase):
         self.assertEqual([finding["header"] for finding in state["findings"]], ["Shell injection"])
         self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
 
-    def test_closed_findings_need_change_or_one_proven_reopening_verdict(self):
+    def test_closed_findings_need_change_or_a_proven_verdict_to_get_a_fixer_again(self):
         for severity in runner.SEVERITIES:
-            for changed, verdict, kept in (
+            for changed, verdict, proven in (
                     (False, "", False),
                     (False, "F1 unresolved: rows.py:50 drops rows", True),
                     (False, "F1 unresolved: rows.py:500 drops rows", False),
+                    (False, "F1 fixed: rows.py:50 keeps rows", False),
                     (False, "F1 unresolved: rows.py:50 drops rows\nF1 unresolved: rows.py:500 drops rows", False),
                     (True, "", True)):
                 with self.subTest(severity=severity, changed=changed, verdict=verdict):
                     prior = {"severity": severity, "header": "Lost rows", "file": "rows.py", "lines": "50-50",
                              "content": "drops rows", "id": "F1", "from": [777, 0], "closed": True,
-                             "changed": changed, "cut": False, "files": {}, "proof": {}, "unseen": {},
-                             "reason": "", "tried": True}
+                             "changed": changed, "cut": False, "files": {}, "proof": set(), "unseen": {},
+                             "touched": set(), "elsewhere": set(), "reason": "", "tried": True}
                     finding = {**{name: prior[name] for name in ("severity", "file", "lines", "content")},
                                "header": "[F1 unresolved] Lost rows"}
                     findings, closed = runner.settle_priors([finding], [prior], {"prior_findings": verdict},
                                                             {"rows.py": {50}}, "test", False)
-                    self.assertEqual([finding["header"] for finding in findings], ["Lost rows"] * kept)
+                    # a P0 or P1 can be closed wrongly, so it's never dropped. without proof it only waits for a person.
+                    kept = proven or severity in ("P0", "P1")
+                    self.assertEqual([(finding["header"], finding.get("needs_person", False)) for finding in findings],
+                                     [("Lost rows", not proven)] * kept)
                     self.assertEqual(closed, [])
+
+    def test_a_p0_that_was_closed_wrongly_comes_back(self):
+        self.first_review(self.issue("[P0] Lost rows", 50))
+        self.outcome(("🚫", "🟥 P0 lost rows", "can't happen."))
+        self.commit("other.py", "other = 1\n")
+        _, state = self.rereview(prior="F1 never true: rows.py:50 keeps it")
+        self.assertEqual((state["findings"], state["closed"]), ([], [[777, 0]]))
+        again = self.issue("[P0] [F1 unresolved] Lost rows", 50)
+        for number, issues, verdict in ((2, [again], "F1 unresolved: the reason is wrong"), (3, [], "")):
+            self.dispatched.clear()
+            self.commit("other.py", f"other = {number}\n")
+            _, state = self.rereview(*issues, prior=verdict)
+            [finding] = state["findings"]
+            self.assertEqual((finding["header"], finding["from"], finding["needs_person"]), ("Lost rows", [777, 0], True))
+            self.assertEqual((self.checks[-1][2]["conclusion"], self.dispatched), ("failure", []))
+        # a line that shows it is worth a fixer.
+        self.commit("other.py", "other = 4\n")
+        _, state = self.rereview(again, prior="F1 unresolved: rows.py:50 drops them")
+        self.assertNotIn("needs_person", state["findings"][0])
+        self.assertEqual(len(self.dispatched), 1)
+
+    def test_a_file_a_finding_names_is_followed_through_a_rename(self):
+        query = "def find_{0}(name):\n    return db.execute(f\"select * from {0} where name = '{{name}}'\")\n"
+        for folder, target, named in (("", "", "orders.py"), ("db/", "db/", "orders.py"), ("db/", "shop/", "db/orders.py"),
+                                      ("db/", "shop/", "orders.py"), ("db/", "shop/", "every file in db/")):
+            with self.subTest(folder=folder, target=target, named=named):
+                self.doCleanups()
+                self.setUp()
+                for name in ("db", "shop"):
+                    (self.smoke.checkout / name).mkdir()
+                self.commit(f"{folder}users.py", query.format("users"))
+                self.commit(f"{folder}orders.py", query.format("orders"))
+                self.first_review(self.issue("[P0] SQL injection", 2, f"{folder}users.py", f"{named} has it too."))
+                self.git(["mv", f"{folder}orders.py", f"{target}purchases.py"])
+                self.git(["commit", "-m", "rename"])
+                self.rereview()
+                # the finding still has the old name when the last reviewed commit already has the new one.
+                self.commit(f"{folder}users.py", "def find_users(name):\n    return db.users(name)\n")
+                [note], _ = self.rereview()
+                self.assertEqual(note["files"][f"{target}purchases.py"], "added by this PR")
+                self.assertNotIn(f"{folder}orders.py", note["files"])
+                self.assertIn("where name = '{name}'", "".join(self.shown()[f"{target}purchases.py"]))
+
+    def test_only_lines_the_reviewer_was_given_prove_anything(self):
+        for pruned, line, kept in ((False, 299, False), (True, 299, True), (True, 50, False)):
+            with self.subTest(pruned=pruned, line=line):
+                self.doCleanups()
+                self.setUp()
+                self.first_review(self.issue("[P1] Lost rows", 50))
+                self.commit("rows.py", self.rows() + "pad = 1\n" * 400 + "keep(rows)\n")
+                self.pruned = pruned
+                _, state = self.rereview(prior=f"F1 fixed: rows.py:{line} keeps them")
+                self.assertEqual(len(state["findings"]), int(kept))
+
+    def test_a_fix_in_a_file_the_finding_does_not_name_closes_it(self):
+        for changed, status, kept in ((True, "fixed", False), (True, "never true", True), (False, "fixed", True)):
+            with self.subTest(changed=changed, status=status):
+                self.doCleanups()
+                self.setUp()
+                self.first_review(self.issue("[P0] Lost rows", 50))
+                self.commit("app.py" if changed else "other.py", "keep(rows)\n")
+                _, state = self.rereview(prior=f"F1 {status}: app.py:1 keeps them")
+                self.assertEqual(len(state["findings"]), int(kept))
+
+    def test_a_rejection_can_be_confirmed_in_the_file_it_names(self):
+        self.commit("load.py", "def load(path):\n    return checked(path)\n")
+        self.first_review(self.issue("[P1] Lost rows", 50))
+        self.outcome(("🚫", "🟧 P1 lost rows", "`load.py:2` checks every row first."))
+        self.commit("other.py", "other = 1\n")
+        [note], state = self.rereview(prior="F1 never true: load.py:2 checks every row")
+        self.assertEqual((note["files"]["load.py"], state["findings"]), ("named by the fixer", []))
+
+    def test_a_fix_after_a_rejection_counts_in_every_later_review(self):
+        self.first_review(self.issue("[P0] Lost rows", 50))
+        self.outcome(("🚫", "🟥 P0 lost rows", "can't happen."))
+        self.commit("rows.py", self.rows(line_50="row_50 = keep(50)"))
+        _, state = self.rereview()
+        self.assertEqual(len(state["findings"]), 1)
+        self.commit("other.py", "other = 1\n")
+        _, state = self.rereview(prior="F1 fixed: rows.py:50 keeps rows")
+        self.assertEqual(state["findings"], [])
 
     def test_code_that_moved_to_another_file_is_followed(self):
         batch = "def split(rows):\n    return rows[:-1]\n"
@@ -2085,7 +2174,7 @@ class PRReviewStackTests(unittest.TestCase):
             "raised without its id": (same, ["[P2] Nullable row"], "", False),
             "only a verdict": (same, [], "F2 unresolved: rows.py:60 still allows None", True),
             "only a claim": (same, [], "F2 unresolved: it's still there", False),
-            "higher severity without proof": (same, ["[P1] [F2 unresolved] Nullable row"], "", False),
+            "higher severity without proof": (same, ["[P1] [F2 unresolved] Nullable row"], "", True),
             "code changed there": (("rows.py", self.rows(line_60="row_60 = None")), [prior], "", True),
             "cited code changed": (("rows.py", self.rows(line_90="row_90 = None")), [prior], "", True),
         }
@@ -2167,11 +2256,11 @@ class PRReviewStackTests(unittest.TestCase):
                 self.assertEqual(self.open(state), [("P2", "Lost rows", "50-50", "unresolved")])
                 self.assertEqual(state["closed"], [[777, 1]])
 
-    def test_parentheses_in_filenames_are_not_citation_punctuation(self):
-        for path in ("(web)/rows.py", "web/(views)/rows.py", "web/rows(old).py",
-                     "(legacy/rows.py", "(rows.py", "web/(rows.py"):
-            for wrapped in (False, True):
-                with self.subTest(path=path, wrapped=wrapped):
+    def test_a_citation_can_name_any_path_and_have_brackets_around_it(self):
+        for path in ("(web)/rows.py", "web/(views)/rows.py", "web/rows(old).py", "(legacy/rows.py", "(rows.py", "web/(rows.py",
+                     "runs/last week/$id.py", "app/[id]/rows.py", "Dockerfile"):
+            for citation in ("{}:50", "({}:50)", "`{}:50`", "[{}:50](https://example.com)", "./{}:50"):
+                with self.subTest(path=path, citation=citation):
                     self.doCleanups()
                     self.setUp()
                     (self.smoke.checkout / path).parent.mkdir(parents=True, exist_ok=True)
@@ -2180,9 +2269,20 @@ class PRReviewStackTests(unittest.TestCase):
                     self.answer = {"key_issues_to_review": [self.issue("[P2] Lost rows", 50, file=path)]}
                     self.review()
                     self.commit("other.py", "other = 1\n")
-                    citation = f"({path}:50)" if wrapped else f"{path}:50"
-                    _, state = self.rereview(prior=f"F1 fixed: {citation} keeps it")
+                    _, state = self.rereview(prior=f"F1 fixed: {citation.format(path)} keeps it")
                     self.assertEqual(self.open(state), [])
+
+    def test_only_an_exact_path_or_a_unique_name_is_cited(self):
+        paths = {"rows.py", "web/rows.py", "api/rows.py", "api/load.py", "my dir/load all.py", "tools/run", "app.tgz"}
+        for evidence, expected in (
+                ("web/rows.py:5 and `api/rows.py`:6", [("web/rows.py", 5), ("api/rows.py", 6)]), ("rows.py:5", [("rows.py", 5)]),
+                ("load.py:5, lines 7-9", [("api/load.py", 5)]), ("load.py, lines 7-9", [("api/load.py", 7)]),
+                ("my dir/load all.py:5", [("my dir/load all.py", 5)]), ("app.tgz is there.", [("app.tgz", 0)]),
+                ("lib/web/rows.py:5", []), ("../web/rows.py:5", []), ("my-load.py:5 (old)load.py:5 reload.py:5", []),
+                ("web/rows.py.orig:5 app.tgz-old app.tgz/x", []), ("tools/run is there", [("tools/run", 0)]),
+                ("another run is there", []), ("run:5", [("tools/run", 5)])):
+            with self.subTest(evidence):
+                self.assertEqual(runner.cited_lines(evidence, paths), expected)
 
     def test_a_new_bug_with_the_title_of_a_rejected_one_is_kept(self):
         for severity, line, kept in (("P0", 90, True), ("P2", 90, True), ("P0", 12, True), ("P2", 12, False)):
@@ -2262,14 +2362,14 @@ class PRReviewStackTests(unittest.TestCase):
         self.assertEqual(self.open(state), [("P2", "Missing package", "1-1", "unresolved")])
 
     def test_name_evidence_requires_an_exact_or_unique_file_reference(self):
-        prior = {"severity": "P2", "reason": "", "cut": False, "unseen": {}, "file": "api/pp.py",
-                 "proof": {"api/pp.py": True, "web/pp.py": False}, "files": {}, "touched": {"api/pp.py"}}
+        prior = {"severity": "P2", "reason": "", "cut": False, "unseen": {}, "file": "api/pp.py", "proof": {"api/pp.py", "web/pp.py"},
+                 "files": {"web/pp.py": "gone"}, "touched": {"api/pp.py"}, "elsewhere": set()}
         for evidence, expected in (("app.py:12 was fixed", False), ("other/pp.py is gone", False),
                                    ("pp.py is gone", False), ("web/pp.py is gone", False),
                                    ("api/pp.py is gone", True), ("(`api/pp.py`).", True)):
             with self.subTest(evidence=evidence):
                 self.assertEqual(runner.proves("fixed", evidence, prior, {}, False), expected)
-        prior["proof"] = {"api/pp.py": True}
+        prior.update(proof={"api/pp.py"}, files={})
         self.assertTrue(runner.proves("fixed", "pp.py was deleted", prior, {}, False))
         self.assertFalse(runner.proves("fixed", "pp.py was deleted", prior, {"web/pp.py": {12}}, False))
         prior.update(cut=True)
@@ -2326,7 +2426,7 @@ class PRReviewStackTests(unittest.TestCase):
         self.rereview(prior="F1 never true: rows.py:50 keeps it")
         self.commit("other.py", "other = 5\n")
         [note], state = self.rereview()
-        self.assertEqual((note["closed"], state["findings"], self.shown()), (True, [], {}))
+        self.assertEqual((note["closed"], state["findings"]), (True, []))
 
     def test_only_the_bots_latest_outcome_rejects_a_finding(self):
         self.first_review(self.issue("[P2] Nullable row", 60))
@@ -2412,13 +2512,13 @@ class PRReviewStackTests(unittest.TestCase):
                                ("update app.lock", ["api/app.lock"]), ("web/app.lock", ["web/app.lock"]), ("web.lock", ["web/web.lock"]),
                                ("the web app", [])):
             with self.subTest(text):
-                self.assertEqual(runner.named_files(text, known, changed, "api/routes/rows.ts")[0], expected)
+                self.assertEqual(runner.named_files(text, known, changed, "api/routes/rows.ts", {})[0], expected)
         # a folder's files are apart, because a finding can close without all of them.
-        self.assertEqual(runner.named_files("all of `web/`", known, changed, "api/routes/rows.ts")[::2], ([], ["web/index.ts"]))
+        self.assertEqual(runner.named_files("all of `web/`", known, changed, "api/routes/rows.ts", {})[::2], ([], ["web/index.ts"]))
 
     def test_a_fix_can_be_proven_next_to_a_file_nobody_can_show(self):
-        prior = {"severity": "P1", "reason": "", "cut": False, "unseen": {"logo.png": True}, "proof": {}, "touched": {"thumbs.py"},
-                 "file": "thumbs.py", "files": {}}
+        prior = {"severity": "P1", "reason": "", "cut": False, "unseen": {"logo.png": True}, "proof": set(), "touched": {"thumbs.py"},
+                 "elsewhere": set(), "file": "thumbs.py", "files": {}}
         shown = {"thumbs.py": {6}, "other.py": {2}}
         for status, line, expected in (("fixed", "thumbs.py:6", True), ("never true", "thumbs.py:6", False), ("fixed", "other.py:2", False)):
             with self.subTest(status=status, line=line):
