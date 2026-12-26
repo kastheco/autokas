@@ -2454,6 +2454,27 @@ class PRReviewStackTests(unittest.TestCase):
         state = runner.pr_agent_review_state(self.comments[-1]["body"])
         self.assertEqual((state["restack"], self.open(state)), (True, [("P1", "Lost rows", "50-50", "unresolved")]))
 
+    def test_a_restack_review_is_not_told_about_closed_p1s_but_the_next_review_is(self):
+        self.first_review(self.issue("[P1] Lost rows", 50), self.issue("[P2] Slow loop", 70))
+        self.outcome(("🚫", "🟧 P1 lost rows", "line 50 keeps it."), ("🚫", "🟨 P2 slow loop", "it's fast."))
+        self.commit("other.py", "other = 1\n")
+        _, state = self.rereview(prior="F1 never true: rows.py:50 keeps it")
+        self.assertEqual(self.open(state), [])
+        before = self.git(["rev-parse", "pr2"])
+        self.git(["checkout", "pr1"])
+        self.commit("parent.txt", "parent three\n")
+        self.git(["checkout", "pr2"])
+        self.git(["rebase", "pr1"])
+        self.commit("other.py", "other = 2\n")
+        self.publish()
+        self.answer = {"key_issues_to_review": []}
+        self.review(previous=before)
+        self.assertEqual([(note["header"], note["closed"]) for note in prior_notes(self.calls[-1]["instructions"])], [("Slow loop", True)])
+        self.commit("other.py", "other = 3\n")
+        notes, state = self.rereview()
+        self.assertEqual([(note["header"], note["closed"]) for note in notes], [("Lost rows", True), ("Slow loop", True)])
+        self.assertEqual(self.open(state), [])
+
     def test_a_long_title_is_shown_whole_or_keeps_its_finding_open(self):
         for size, expected in ((250, []), (3500, ["P2"])):
             with self.subTest(size=size):

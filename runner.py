@@ -3475,6 +3475,9 @@ def pr_review(job: dict[str, Any]) -> None:
             diff_file.write_text(diff)
             env = pr_agent_env(home, job.get("instructions", ""), model=model)
             priors = prior_findings(repo, number, reviews, latest, reviewed, previous_findings, job["kind"] == "fix", check)
+            if restack:
+                # a smaller model leaves a closed finding out, whatever the code shows. so it judges that code on its own.
+                priors = [prior for prior in priors if not (prior["closed"] and prior["severity"] in ("P0", "P1"))]
             shown = add_review_context(env, repo, checkout, head, whole, scoped, priors, scope)
             log("pr_review_started", repo=repo, pr=number, key=job["key"], head=head,
                 model=model, thinking=CONFIG["pr_review"]["thinking"], round=round_)
