@@ -2060,6 +2060,49 @@ class PRReviewStackTests(unittest.TestCase):
                 self.assertEqual([(finding["header"], finding["prior"]) for finding in state["findings"]],
                                  [("Nullable row", "unresolved")] if kept else [])
 
+    def test_historical_rejections_reopen_after_their_code_changes(self):
+        for severity in ("P2", "P3"):
+            for changed in (60, 90):
+                with self.subTest(severity=severity, changed=changed):
+                    self.doCleanups()
+                    self.setUp()
+                    self.first_review(self.issue(f"[{severity}] Nullable row", 60))
+                    self.outcome(("🚫", f"{severity} nullable row", "the schema rejects null rows."),
+                                 why="`rows.py:90-91` validates them.")
+                    self.commit("other.py", "other = 1\n")
+                    _, state = self.rereview()
+                    self.assertEqual(state["findings"], [])
+                    self.commit("other.py", "other = 2\n")
+                    _, state = self.rereview(self.issue(f"[{severity}] Nullable row", 60))
+                    self.assertEqual(state["findings"], [])
+                    self.commit("rows.py", self.rows(**{f"line_{changed}": f"row_{changed} = None"}))
+                    _, state = self.rereview(self.issue(f"[{severity}] Nullable row", 60))
+                    self.assertEqual(self.open(state), [(severity, "Nullable row", "60-60", "unresolved")])
+
+    def test_citations_only_close_findings_for_an_exact_or_unique_shown_path(self):
+        cases = (("api/rows.py:50", False, True), ("rows.py:50", False, False),
+                 ("web/rows.py:50", True, False), ("`web/rows.py`:50", True, False),
+                 ("rows.py:50", True, True), ("api/rows.py:50", True, False),
+                 ("other/web/rows.py:50", True, True), ("line 50", True, False))
+        for citation, both, kept in cases:
+            with self.subTest(citation=citation, both=both):
+                self.doCleanups()
+                self.setUp()
+                (self.smoke.checkout / "web").mkdir()
+                self.commit("web/rows.py", self.rows())
+                issues = [self.issue("[P2] Lost rows", 50, file="web/rows.py")]
+                if both:
+                    (self.smoke.checkout / "api").mkdir()
+                    self.commit("api/rows.py", self.rows())
+                    issues.append(self.issue("[P3] Slow loop", 50, file="api/rows.py"))
+                self.publish()
+                self.answer = {"key_issues_to_review": issues}
+                self.review()
+                self.commit("other.py", "other = 1\n")
+                _, state = self.rereview(prior=f"F1 fixed: {citation} keeps it")
+                self.assertEqual(self.open(state), [("P2", "Lost rows", "50-50", "unresolved")] * kept
+                                 + [("P3", "Slow loop", "50-50", "unresolved")] * both)
+
     def test_a_new_bug_with_the_title_of_a_rejected_one_is_kept(self):
         for severity, line, kept in (("P0", 90, True), ("P2", 90, True), ("P0", 12, True), ("P2", 12, False)):
             with self.subTest(severity=severity, line=line):

@@ -2899,7 +2899,9 @@ def prior_findings(repo: str, number: int, history: dict[str, dict[str, Any]], l
             continue
         closed = (finding["severity"] not in ("P0", "P1") or first in settled
                   or bool(settled_review(repo, review, exclude_check=check)))
-        priors.append({**finding, "from": list(first), "reviewed": None if closed else review["head"],
+        # lower-severity rejections still need their code compared after they leave the latest review.
+        compare = not closed or finding["severity"] in ("P2", "P3")
+        priors.append({**finding, "from": list(first), "reviewed": review["head"] if compare else None,
                        "reason": entry["reason"], "closed": closed, "tried": True})
     priors.sort(key=lambda prior: (prior["closed"], prior["severity"]))
     heads = {review["comment"]: review["head"] for review in reviews}
@@ -3196,13 +3198,23 @@ def proves(status: str, evidence: str, prior: dict[str, Any], shown: dict[str, s
     unseen = any(prior["unseen"].values())
     if prior["cut"] or (unseen and status != "fixed") or (restack and severe and status == "never true"):
         return False
+    by_name: dict[str, list[str]] = {}
+    for path in shown:
+        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
     if status == "fixed" and (unseen or (severe and prior["reason"])):
         # a fixer called it false without changing anything, so only a file that changed since can have fixed it.
         shown = {path: shown[path] for path in shown.keys() & prior["touched"]}
-    for path, lines in shown.items():
-        name = rf"{re.escape(path.rsplit('/', 1)[-1])}`?:" + (r"|\blines?\s+" if path == prior["file"] else "")
-        if any(int(match[1]) in lines for match in re.finditer(rf"(?:{name})(\d+)", evidence)):
+    for match in re.finditer(r"([\w@.+\-/\[\]()~]+)`?:(\d+)", evidence):
+        path, number = match[1], int(match[2])
+        if "/" not in path:
+            paths = by_name.get(path, [])
+            if len(paths) != 1:
+                continue
+            path = paths[0]
+        if number in shown.get(path, set()):
             return True
+    if any(int(match[1]) in shown.get(prior["file"], set()) for match in re.finditer(r"\blines?\s+(\d+)", evidence)):
+        return True
     return False
 
 
