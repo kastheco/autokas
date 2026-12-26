@@ -2110,7 +2110,8 @@ class PRReviewStackTests(unittest.TestCase):
                                  + [("P3", "Slow loop", "50-50", "unresolved")] * both)
 
     def test_parentheses_in_filenames_are_not_citation_punctuation(self):
-        for path in ("(web)/rows.py", "web/(views)/rows.py", "web/rows(old).py"):
+        for path in ("(web)/rows.py", "web/(views)/rows.py", "web/rows(old).py",
+                     "(legacy/rows.py", "(rows.py", "web/(rows.py"):
             for wrapped in (False, True):
                 with self.subTest(path=path, wrapped=wrapped):
                     self.doCleanups()
