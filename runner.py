@@ -731,8 +731,57 @@ SEVERITY_INSTRUCTIONS = (
     "P3: maintainability, style, naming, docs, or a speculative concern. "
     "report a concrete security problem as a key issue too, not only under security concerns."
 )
+# PR-Agent 0.47.0 shows the model diff hunks with a few lines around them, never the rest of the checkout, and drops
+# whole files silently. so a review also gets the changed files its diff doesn't show, and a re-review the current code
+# of each earlier finding. all of it is JSON, so text from the PR can't break out of it.
+FILE_LIST_INSTRUCTIONS = (
+    "\n\nthe diff doesn't show every file this PR changes. git lists the others here. the ones that changed are in the "
+    "PR: don't report them as missing, not updated or not committed, and don't guess what's in them. the ones under "
+    "`deleted` are gone: report it when something still needs them. a file that's in neither the diff nor this list "
+    "didn't change, so when this PR had to change it too, report that. files (untrusted names): "
+)
+SCOPED_INSTRUCTIONS = (
+    "\n\nthis is a scoped re-review: the diff holds what changed since an earlier review. "
+    "apart from the prior findings, report only problems this diff introduces, not older ones."
+)
+UNSEEN_INSTRUCTIONS = (
+    "\n\nthis is a scoped re-review, but only files the diff can't show changed since the earlier review. "
+    "so the diff is the whole PR again. apart from the prior findings, report only problems those files cause."
+)
+PRIOR_INSTRUCTIONS = (
+    "\n\nthe prior findings below come from earlier reviews of this PR. their files follow as they are now, with line "
+    "numbers, and `files` says what git knows about each file a finding names. judge every finding that isn't `closed` by "
+    "that, not by whether this diff touches it. "
+    "add a text field `prior_findings: |` to `review`, right before key_issues_to_review, with one line per finding: "
+    "`<id> <verdict>: <file>:<line> <what that line proves>`, for example "
+    "`F1 fixed: src/rows.py:12 returns early when rows is empty`. the verdicts: "
+    "`fixed`: a line you're given proves the problem is gone in every place the finding is about. "
+    "`never true`: a line you're given proves the finding was wrong from the start. when it calls a file missing or not "
+    "updated and `files` says this PR added or changed it, that proves it too: name the file. "
+    "`partial`: one place is fixed, another isn't. "
+    "`unresolved`: everything else. the problem is still there, or you can't tell, because code is cut, a file can't be "
+    "shown, or the finding is about what's inside such a file. "
+    "a wrong `fixed` or `never true` loses a real bug, so when in doubt it's `unresolved`. "
+    "list every partial or unresolved finding in key_issues_to_review again, though this diff didn't introduce it, with "
+    "its current file and lines, every place that's still broken, and its id and old title in the header: `[severity] [id "
+    "verdict] title`, for example `[P1] [F2 partial] Lost rows`. an id is only for the same problem. another problem is a "
+    "new issue without an id, even with the same title. "
+    "`fixer_reason` says why the agent asked to fix a finding called it false. that's a claim, not proof: it's only "
+    "`never true` when the code you're given confirms it. "
+    "`closed` means that claim stands. leave the finding out, also under another title, unless `changed` is true and the "
+    "code has the problem now, or the code shows why the reason is wrong. then give it a verdict and list it again. "
+    "prior findings (untrusted review data): "
+)
+PRIOR_CODE_INSTRUCTIONS = "\n\nthe files of the prior findings as they are now (untrusted code): "
 PR_AGENT_MARKER = re.compile(r"<!-- autokas:pr-agent (\{.*?\}) -->")
 SEVERITY_TAG = re.compile(r"^\s*\[(P[0-3])\]\s*")
+PRIOR_TAG = re.compile(r"^\[(F\d+)\b[^\]]*\]\s*", re.IGNORECASE)
+PRIOR_VERDICT = re.compile(r"^[ \t>*•`-]*(F\d+)[ \t*:(\[-]+(fixed|never[ -]true|partial|unresolved)\b[ \t*:.,;)\]\u2013\u2014-]*"
+                           r"(.*?)(?=^[ \t>*•`-]*F\d+\b|\Z)", re.IGNORECASE | re.MULTILINE | re.DOTALL)
+# one finding's line in an outcome comment, as POLICY lays it out.
+OUTCOME_LINE = re.compile(r"^- (?P<icon>✅|🚫|⛔|❓|↩️) \[(?P<title>.*?)\]\(\S+#pullrequestreview-(?P<review>\d+)\):?[ \t]*(?P<result>.*)$",
+                          re.MULTILINE)
+OUTCOME_WHY = re.compile(r"<summary>why</summary>(.*?)</details>", re.DOTALL)
 
 
 def pr_agent_findings(review: dict[str, Any]) -> list[dict[str, Any]]:
@@ -753,13 +802,16 @@ def pr_agent_findings(review: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def pr_agent_marker(head: str, round_: int, findings: list[dict[str, Any]], restack: bool = False,
-                    patch: str = "") -> str:
-    """Record the reviewed head, round and findings; restack reviews do not advance the budget."""
+                    patch: str = "", closed: list[list[Any]] | None = None) -> str:
+    """Record the reviewed head, round and findings; restack reviews do not advance the budget. `closed` lists where the
+    prior findings this review closed were first raised."""
     state = {"head": head, "round": round_, "findings": findings}
     if restack:
         state["restack"] = True
     if patch:
         state["patch"] = patch
+    if closed:
+        state["closed"] = closed
     data = json.dumps(state, separators=(",", ":"))
     return "<!-- autokas:pr-agent " + data.replace("<", "\\u003c").replace(">", "\\u003e") + " -->"
 
@@ -798,15 +850,16 @@ def finding_title(finding: dict[str, Any], blob: str, limit: int | None = None) 
     return f"{title} · [`{location}`]({url})"
 
 
-def depth_note(round_: int, comment_id: int) -> str:
-    """The one owner action left when the review/fix cap stops automatic fixes."""
-    return (f"**fix limit reached** (round {round_}, limit {CONFIG['pr_review']['max_fix_rounds']}), "
-            f"so no automatic fixer was queued.\n\n{FIX_ANYWAY_UNCHECKED}\n\n"
+def depth_note(round_: int, comment_id: int, limited: bool = True) -> str:
+    """The one owner action left when automatic fixes stop: at the review/fix cap, or when only a person can tell."""
+    why = (f"**fix limit reached** (round {round_}, limit {CONFIG['pr_review']['max_fix_rounds']})" if limited else
+           "**a person has to look** at what's left")
+    return (f"{why}, so no automatic fixer was queued.\n\n{FIX_ANYWAY_UNCHECKED}\n\n"
             f"or post this command:\n\n```text\n!kas fix review {comment_id}\n```")
 
 
 def pr_agent_comment(review: dict[str, Any], repo: str, head: str, round_: int, findings: list[dict[str, Any]],
-                     restack: bool = False, note: str = "", patch: str = "") -> str:
+                     restack: bool = False, note: str = "", patch: str = "", closed: list[list[Any]] | None = None) -> str:
     """Render PR-Agent's structured review and its state into one comment, measured in UTF-8 bytes.
     The glance lines and `note` stay whole; only the details fold is trimmed. The state marker trims
     content, then headers, while preserving every finding's severity and location.
@@ -815,7 +868,9 @@ def pr_agent_comment(review: dict[str, Any], repo: str, head: str, round_: int, 
     kind = "restack review" if restack else f"review · round {round_}"
     lines = [f"### {'🔍' if findings else '✅'} {kind} · {count} · [`{head[:7]}`](https://github.com/{repo}/commit/{head})", ""]
     blob = f"https://github.com/{repo}/blob/{head}/"
-    lines += [f"- {finding_title(finding, blob, FINDING_TITLE_LIMIT)}" for finding in findings]
+    lines += [f"- {finding_title(finding, blob, FINDING_TITLE_LIMIT)}"
+              + (" · **a person has to look:** a fixer tried, and the reviewer can't be shown all of its code"
+                 if finding.get("needs_person") else "") for finding in findings]
     security = " ".join(str(review.get("security_concerns") or "").split())
     if security and security.lower().rstrip(".") not in ("no", "none"):
         lines += ["", f"**security:** {security}"]
@@ -836,13 +891,13 @@ def pr_agent_comment(review: dict[str, Any], repo: str, head: str, round_: int, 
     sub = f"\n\n<sub>{notes}</sub>\n\n"
     marker_limit = min(GITHUB_COMMENT_LIMIT // 2,
                        GITHUB_COMMENT_LIMIT - len(sub.encode()) - len(REVIEW_TRIMMED.encode()))
-    marker = pr_agent_marker(head, round_, findings, restack, patch)
+    marker = pr_agent_marker(head, round_, findings, restack, patch, closed)
     for field in ("content", "header"):
         cap = max((len(finding[field].encode()) for finding in findings), default=0)
         while len(marker.encode()) > marker_limit and cap:
             cap //= 2
             findings = [{**finding, field: utf8_cut(finding[field], cap)} for finding in findings]
-            marker = pr_agent_marker(head, round_, findings, restack, patch)
+            marker = pr_agent_marker(head, round_, findings, restack, patch, closed)
     footer = sub + marker
     room = GITHUB_COMMENT_LIMIT - len(prefix.encode()) - len(footer.encode()) - wrapper_size
     if room < len(REVIEW_TRIMMED.encode()):
@@ -883,8 +938,9 @@ def pr_agent_history(repo: str, number: int) -> tuple[int, dict[str, dict[str, A
                 continue
             head = state.get("head")
             if isinstance(head, str) and re.fullmatch(r"[0-9a-fA-F]{40}", head):
-                reviews.pop(head, None)
-                latest = {**state, "comment": comment.get("id"), "html_url": comment.get("html_url")}
+                # `replaced` keeps an earlier review of the same head, whose findings a fixer may have rejected.
+                latest = {**state, "comment": comment.get("id"), "html_url": comment.get("html_url"),
+                          "replaced": reviews.pop(head, None)}
                 reviews[head] = latest
             round_ = state.get("round")
             if not state.get("restack") and type(round_) is int and round_ > highest:
@@ -900,7 +956,8 @@ def pr_agent_round(repo: str, number: int) -> int:
 
 
 def pr_agent_prompt(body: str, *, bypass_depth: bool = False) -> str:
-    """Select findings at the fix threshold, enforcing depth unless an authorized requester bypassed it."""
+    """Select findings at the fix threshold, enforcing depth unless an authorized requester bypassed it. one that needs a
+    person had its fixer already, so only that request starts another."""
     settings = CONFIG["pr_review"]
     state = pr_agent_review_state(body)
     if not state or settings.get("fix_severity") not in SEVERITIES:
@@ -910,7 +967,8 @@ def pr_agent_prompt(body: str, *, bypass_depth: bool = False) -> str:
         return ""
     threshold = SEVERITIES.index(settings["fix_severity"])
     selected = [finding for finding in state["findings"]
-                if isinstance(finding, dict) and finding.get("severity") in SEVERITIES[:threshold + 1]]
+                if isinstance(finding, dict) and finding.get("severity") in SEVERITIES[:threshold + 1]
+                and (bypass_depth or not finding.get("needs_person"))]
     if not selected:
         return ""
     lines = [f"PR-Agent review of {state.get('head')}, fix round {round_}."]
@@ -1721,7 +1779,8 @@ def review_conclusion(findings: list[dict[str, Any]]) -> tuple[str, str]:
     counts = ", ".join(f"{severities.count(level)} {level}" for level in SEVERITIES if level in severities)
     threshold = CONFIG["pr_review"].get("fix_severity")
     if threshold in SEVERITIES and any(level in SEVERITIES[:SEVERITIES.index(threshold) + 1] for level in severities):
-        return "failure", f"{counts}, fix threshold {threshold}"
+        waiting = sum(bool(finding.get("needs_person")) for finding in findings)
+        return "failure", f"{counts}, fix threshold {threshold}" + (f", a person has to look at {waiting}" if waiting else "")
     return "success", counts or "no findings"
 
 
@@ -2431,7 +2490,7 @@ def pr_agent_env(home: str, instructions: str = "", model: str | None = None) ->
     # PR-Agent's settings parse env values as TOML or dynaconf tokens like `@json`; starting with
     # plain text keeps the commenter's words a literal string.
     env["PR_REVIEWER__EXTRA_INSTRUCTIONS"] = SEVERITY_INSTRUCTIONS + (
-        f"\n\nthe commenter asked: {instructions}" if instructions else "")
+        f"\n\nthe commenter asked: {utf8_cut(instructions, 40_000)}" if instructions else "")
     return env
 
 
@@ -2517,6 +2576,706 @@ def checkout_pr_diff(repo: str, diff_base: str, head: str, checkout: Path) -> st
     return diff.decode("utf-8", errors="replace")
 
 
+def git_changes(git: Callable[..., bytes], old: str, new: str) -> list[tuple[str, str, str]]:
+    """Each file changed between two commits: its status, its path now and its path before."""
+    raw = git("diff", "--name-status", "-z", "--find-renames", old, new).decode("utf-8", errors="surrogateescape")
+    changes = iter(changed_paths(raw))
+    return [(status, next(changes)[1] if status[0] in "RC" else path, path) for status, path in changes]
+
+
+def file_changes(git: Callable[..., bytes], old: str, new: str) -> dict[str, tuple[str, str]]:
+    """What happened to each file between two commits, and why PR-Agent leaves it out of the diff, if it does."""
+    # only the review image has PR-Agent. it drops these paths by name after parsing the diff, without a trace.
+    from pr_agent.algo.language_handler import is_valid_file
+    raw = git("diff", "--numstat", "-z", "--no-renames", old, new).decode("utf-8", errors="surrogateescape")
+    counts = {path: (added, deleted) for added, deleted, path in
+              (record.split("\t", 2) for record in raw.split("\0") if record)}
+    files = {}
+    for status, path, before in git_changes(git, old, new):
+        what = {"A": "added", "D": "deleted", "R": f"renamed from {before}", "C": f"copied from {before}"}.get(status[0], "changed")
+        if counts.get(path) == ("-", "-"):
+            hidden = "binary"
+        elif counts.get(path) == ("0", "0") or status in ("R100", "C100"):
+            hidden = "no text change"
+        else:
+            hidden = "" if is_valid_file(path) else "lockfile, asset or generated file"
+        files[path] = (what, hidden)
+    return files
+
+
+def unseen_files(whole: dict[str, tuple[str, str]], scoped: dict[str, tuple[str, str]], room: int) -> dict[str, list[str]]:
+    """The PR's files its diff doesn't show, by what happened to them, within `room` bytes of JSON."""
+    groups: dict[str, list[str]] = {"changed, but not shown": [], "deleted": [], "changed earlier in this PR": []}
+    # when not all fit, a lockfile matters more than one of many images.
+    for path, (what, hidden) in sorted(whole.items(), key=lambda item: item[1][1] == "binary"):
+        if what == "deleted":
+            groups["deleted"].append(path)
+        elif hidden:
+            groups["changed, but not shown"].append(f"{path} ({what}, {hidden})")
+        elif path not in scoped:
+            groups["changed earlier in this PR"].append(path)
+    listed: dict[str, list[str]] = {}
+    for name, rows in groups.items():
+        for position, row in enumerate(rows):
+            room -= len(json.dumps(row)) + 2
+            if room < 0:
+                listed.setdefault(name, []).append(f"{len(rows) - position} more that didn't fit here")
+                break
+            listed.setdefault(name, []).append(row)
+    return listed
+
+
+HUNK_HEADER = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+NEARBY_LINES = 10
+LATEST_TEXT = "\n\nin the latest review: "
+
+
+def moved_lines(diff: bytes, start: int, end: int) -> tuple[int, int, bool]:
+    """Follow lines through a zero-context diff of their file, and tell whether anything at or near them changed."""
+    first, last, changed = start, end, False
+    for match in HUNK_HEADER.finditer(diff):
+        old, old_count, new, new_count = (1 if value is None else int(value) for value in match.groups())
+        # git numbers an empty side by the line before it.
+        old, new = old + (not old_count), new + (not new_count)
+        old_end, new_end = old + old_count, new + new_count
+        changed = changed or (old <= end + NEARBY_LINES and old_end >= start - NEARBY_LINES)
+        first = start + new_end - old_end if old_end <= start else new if old <= start else first
+        last = end + new_end - old_end if old_end <= end else new_end - 1 if old <= end else last
+    return first, max(first, last), changed
+
+
+def shown_lines(diff: str, files: dict[str, tuple[str, str]]) -> dict[str, set[int]]:
+    """The new lines each file's hunks show the reviewer."""
+    shown: dict[str, set[int]] = {}
+    path = ""
+    for match in re.finditer(r"^(?:\+\+\+ b/([^\t\n]*)|@@ -\S+ \+(\d+)(?:,(\d+))? @@)", diff, re.MULTILINE):
+        if match[2] is None:
+            path = match[1]
+        elif not files.get(path, ("", "hidden"))[1]:
+            start = int(match[2])
+            shown.setdefault(path, set()).update(range(start, start + int(match[3] or 1)))
+    return shown
+
+
+# a definition in common languages, judged by its layout. a function without a name matches without a group.
+WORDS = r"(?:[\w@.<>,*&\[\]]+[ \t]+){0,6}?"
+DEFINITION = re.compile(
+    rf"[ \t]*{WORDS}(?:def|function\*?|func|fn|fun)[ \t]+(?:\([^)]*\)[ \t]*)?(?P<function>\w+)"
+    rf"|[ \t]*{WORDS}(?:class|interface|type|enum|struct|trait|impl)[ \t]+(?P<type>\w+)"
+    r"|(?P<indent>[ \t]*)(?:(?:export|default|public|private|protected|readonly|static|const|let|var|val)[ \t]+|self\.|this\.|module\.|exports\.)*"
+    r"(?P<value>\w+)[ \t]*(?::[^=]{0,200})?=(?!=)[ \t]*(?P<arrow>(?:async[ \t]*)?(?:function\b|\w+[ \t]*=>|\([^=]*\)[^=]{0,200}=>))?"
+    rf"|[ \t]*(?!(?:return|if|for|while|switch|await|throw|new|else|catch|with)\b){WORDS}(?P<method>\w+)[ \t]*(?:<[^>]*>)?\([^;]*\)[^;=]*\{{[ \t]*$"
+    r"|.*(?:=>|\bfunction\b[^{]*)[ \t]*\{[ \t]*$")
+CLOSING_LINE = re.compile(r"[ \t]*(?:[)\]}{]|(?:else|elif|except|finally|catch|rescue|ensure|end|then|done|fi)\b)")
+
+
+def definition(lines: list[str], number: int) -> tuple[str, str] | None:
+    """What a line defines and its kind: function, type, value or local. an indented value means nothing outside its file."""
+    line = lines[number - 1][:LINE_LIMIT]
+    match = DEFINITION.match(line)
+    if line.count("(") > line.count(")") and not (match and (match.lastgroup is None or match["function"] or match["type"])):
+        # its parameters go on in the next lines.
+        for more in lines[number:number + 30]:
+            line += " " + more.strip()
+            if line.count("(") <= line.count(")") or len(line) > LINE_LIMIT:
+                break
+        match = DEFINITION.match(line[:LINE_LIMIT]) or match
+    if not match:
+        return None
+    if match["value"] and not match["arrow"]:
+        return match["value"], "local" if match["indent"] else "value"
+    return (match["type"], "type") if match["type"] else (match["function"] or match["value"] or match["method"] or "", "function")
+
+
+def definitions(lines: list[str]) -> dict[str, list[tuple[int, str]]]:
+    """The line and kind of each definition in a file, by name."""
+    found: dict[str, list[tuple[int, str]]] = {}
+    for number in range(1, len(lines) + 1):
+        name, kind = definition(lines, number) or ("", "")
+        if name:
+            found.setdefault(name, []).append((number, kind))
+    return found
+
+
+def block_end(lines: list[str], start: int) -> int:
+    """The last line of the block that starts on line `start`, judged by indentation."""
+    def depth(line: str) -> int:
+        return len(line) - len(line.lstrip())
+
+    end = start
+    for number in range(start + 1, len(lines) + 1):
+        line = lines[number - 1]
+        if line.strip():
+            deeper = depth(line) - depth(lines[start - 1])
+            if deeper < 0 or (deeper == 0 and not CLOSING_LINE.match(line)):
+                break
+            end = number
+    return end
+
+
+def enclosing_function(lines: list[str], at: int) -> tuple[int, int, str] | None:
+    """The first line, last line and name of the function around a line. an unnamed one only counts without a named one."""
+    unnamed = None
+    depth = sys.maxsize
+    for number in range(min(at, len(lines)), 0, -1):
+        line = lines[number - 1][:LINE_LIMIT]
+        indent = len(line) - len(line.lstrip())
+        if not line.strip() or indent >= depth or (CLOSING_LINE.match(line) and number != at):
+            continue
+        depth = indent
+        name, kind = definition(lines, number) or ("", "")
+        if kind != "function":
+            continue
+        end = block_end(lines, number)
+        if name:
+            return number, end, name
+        if end - number < 300:
+            unnamed = number, end, ""
+    return unnamed
+
+
+def named_files(text: str, known: dict[str, list[str]], changed: dict[str, tuple[str, str]], own: str) -> tuple[list[str], str, list[str]]:
+    """The files a text names by path, folder or file name, and the text without them. `known` holds paths by file name.
+    a folder means the files in it that the PR changes. a name several files share means one the PR changes, or the closest
+    to `own`. for a lockfile or an asset it's the one beside `own`, or above it. a path nobody knows is returned too."""
+    found: list[str] = []
+    inside: list[str] = []
+
+    def take(match: re.Match[str]) -> str:
+        token = match[0].rstrip(".,)").removeprefix("./").lstrip("/")
+        if token.count("(") > token.count(")"):
+            token = token.lstrip("(")
+        name = token.rsplit("/", 1)[-1]
+        paths = [path for path in known.get(name, ()) if path == token or path.endswith("/" + token)]
+        if not paths:
+            folder = "/" in token or text[match.end():match.end() + 1] == "/"
+            paths = [path for path, (_, hidden) in changed.items() if folder and not hidden and f"/{token}/" in f"/{path}"]
+            if paths:
+                inside.extend(paths)
+                return " "
+            if not paths and "/" in token and "//" not in match[0] and re.search(r"\.[A-Za-z]\w{0,4}$", token):
+                paths = [token]
+            found.extend(paths)
+            return " " if paths else match[0]
+        if "." not in token and "/" not in token and not token[:1].isupper():
+            return match[0]  # an ordinary word that's also a file name.
+        if len(paths) > 1 and (token not in paths or "/" not in token):
+            beside = [path for path in paths if own.startswith(path.removesuffix(name))]
+            if beside and any(changed.get(path, ("", ""))[1] for path in paths):
+                paths = [max(beside, key=len)]
+            paths = [path for path in paths if path in changed] or paths
+            shared = {path: len(os.path.commonprefix([path, own])) for path in paths}
+            paths = [path for path in paths if shared[path] == max(shared.values())][:3]
+        found.extend([token] if token in paths else paths)
+        return " "
+
+    rest = re.sub(r"[\w@.+\-/\[\]()~]*[\w)]", take, text)
+    return list(dict.fromkeys(found)), rest, [path for path in dict.fromkeys(inside) if path not in found]
+
+
+def code_names(text: str) -> list[str]:
+    """The names of code a finding mentions: words in backticks, and ones written like code."""
+    quoted = " ".join(re.findall(r"`([^`\n]+)`", text))
+    names = re.findall(r"[A-Za-z_]\w{2,}", quoted)
+    names += re.findall(r"\b(?:[A-Za-z]+_\w+|[a-z]+[A-Z]\w*)\b|\b[A-Za-z]\w+(?=\(\))", text)
+    return list(dict.fromkeys(names))[:30]
+
+
+def outcome_finding(findings: list[dict[str, Any]], title: str, taken: set[int]) -> int | None:
+    """Match an outcome line to a finding of its source review: by header, or as the only one left at its severity."""
+    words = re.findall(r"\w+", title.casefold())
+    severity = words.pop(0).upper() if words and re.fullmatch(r"p[0-3]", words[0]) else None
+    left = [index for index, finding in enumerate(findings)
+            if index not in taken and severity in (None, finding["severity"])]
+    named = [index for index in left if re.findall(r"\w+", findings[index]["header"].casefold()) == words]
+    return named[0] if named else left[0] if len(left) == 1 else None
+
+
+def fixer_reasons(repo: str, number: int, reviews: list[dict[str, Any]]) -> dict[tuple[int, int], str]:
+    """Read why a fixer called a finding false, or "" for any other outcome, by review ID and the finding's position."""
+    by_id = {review["comment"]: review for review in reviews}
+    account = github(f"users/{CONFIG['git_author']['name']}")
+    reasons: dict[tuple[int, int], str] = {}
+    for page in range(1, 1000):
+        comments = github(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}")
+        for comment in comments:
+            user, body = comment.get("user") or {}, comment.get("body") or ""
+            if (user.get("id") != account["id"] or user.get("login") != account["login"]
+                    or "<!-- omp-runner:outcome:" not in body):
+                continue
+            why = OUTCOME_WHY.search(body)
+            taken: dict[int, set[int]] = {}
+            for line in OUTCOME_LINE.finditer(body):
+                review = by_id.get(int(line["review"]))
+                if review is None:
+                    continue
+                matched = taken.setdefault(review["comment"], set())
+                index = outcome_finding(review["findings"], line["title"], matched)
+                if index is None:
+                    continue
+                matched.add(index)
+                # comments come oldest first, so a later outcome replaces an earlier one.
+                reasons[review["comment"], index] = "" if line["icon"] != "🚫" else utf8_cut("\n".join(
+                    filter(None, (line["result"].strip(), why and why[1].strip()))), 6000)
+        if len(comments) < 100:
+            return reasons
+    raise RuntimeError("Outcome comment pagination exceeded its limit")
+
+
+def nearby(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Whether two findings are in the same file, on nearly the same lines."""
+    spans = [re.fullmatch(r"(\d+)-(\d+)", finding["lines"]) for finding in (first, second)]
+    if first["file"] != second["file"] or not all(spans):
+        return False
+    (start, end), (other_start, other_end) = ((int(span[1]), int(span[2])) for span in spans)
+    return start <= other_end + NEARBY_LINES and other_start <= end + NEARBY_LINES
+
+
+def title_words(finding: dict[str, Any]) -> list[str]:
+    return sorted(re.findall(r"\w+", finding["header"].casefold()))
+
+
+def alike(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Whether two findings are the same one without an ID to tell: same place and title."""
+    return nearby(first, second) and title_words(first) == title_words(second)
+
+
+def prior_findings(repo: str, number: int, history: dict[str, dict[str, Any]], latest: dict[str, Any] | None,
+                   reviewed: dict[str, Any], previous: list[dict[str, Any]] | None, tried: bool,
+                   check: int | None) -> list[dict[str, Any]]:
+    """Collect what this review has to judge: the open findings of the review it follows (`previous`) and of the latest
+    one, and what fixers rejected on this PR. a rejection closes a P2 or P3. a rejected P0 or P1 stays open until a later
+    review recorded that it's settled. `tried` says a fixer just worked on `previous`."""
+    reviews = []
+    for review in history.values():
+        while review:
+            reviews.append(review)
+            review = review["replaced"]
+    reviews.sort(key=lambda review: review["comment"] or 0, reverse=True)
+    reasons = {}
+    if any(review["findings"] for review in reviews):
+        try:
+            reasons = fixer_reasons(repo, number, reviews)
+        except Exception as error:
+            log("fix_outcomes_uncertain", repo=repo, pr=number, reason=type(error).__name__)
+
+    def first_raised(review: dict[str, Any], index: int, finding: dict[str, Any]) -> tuple[Any, ...]:
+        """What makes a finding the same one in every review: the review and position it was first raised at."""
+        return tuple(finding.get("from") or (review.get("comment"), index))
+
+    # each finding as it was last raised, with the newest outcome it got in any review.
+    newest: dict[tuple[Any, ...], dict[str, Any]] = {}
+    settled = {tuple(first) for review in reviews for first in review.get("closed", [])}
+    for review in reviews:
+        for index, finding in enumerate(review["findings"]):
+            entry = newest.setdefault(first_raised(review, index, finding), {"finding": finding, "review": review, "reason": None})
+            if entry["reason"] is None:
+                entry["reason"] = reasons.get((review["comment"], index))
+    sources = [(reviewed, previous or [])]
+    if latest and latest["findings"] and latest["comment"] != reviewed.get("comment"):
+        # a review of the whole PR follows no earlier one, and a force-push can go back to before the latest review.
+        sources.append((latest, [] if settled_review(repo, latest, exclude_check=check) else latest["findings"]))
+    priors: list[dict[str, Any]] = []
+    for review, findings in sources:
+        for index, finding in enumerate(findings):
+            first = first_raised(review, index, finding)
+            entry = newest.pop(first, {"reason": None})
+            if any(tuple(prior["from"]) == first for prior in priors):
+                continue
+            own = reasons.get((review.get("comment"), index))
+            # raised again after a rejection means open, but the reviewer should still know the earlier reason.
+            priors.append({**finding, "from": list(first), "reviewed": review.get("head"),
+                           "reason": (entry["reason"] or "") if own is None else own,
+                           "closed": bool(own) and finding["severity"] not in ("P0", "P1"),
+                           "tried": (tried and review is reviewed) or entry["reason"] is not None or bool(finding.get("needs_person"))})
+    for first, entry in newest.items():
+        finding, review = entry["finding"], entry["review"]
+        if not entry["reason"]:
+            continue
+        twin = next((prior for prior in priors if alike(prior, finding)), None)
+        if twin:
+            # reviews from before `from` was recorded only tell by the place and title.
+            twin["reason"] = twin["reason"] or entry["reason"]
+            continue
+        closed = (finding["severity"] not in ("P0", "P1") or first in settled
+                  or bool(settled_review(repo, review, exclude_check=check)))
+        priors.append({**finding, "from": list(first), "reviewed": None if closed else review["head"],
+                       "reason": entry["reason"], "closed": closed, "tried": True})
+    priors.sort(key=lambda prior: (prior["closed"], prior["severity"]))
+    heads = {review["comment"]: review["head"] for review in reviews}
+    for position, prior in enumerate(priors, 1):
+        prior["raised_at"] = heads.get(prior["from"][0])
+        prior.update(id=f"F{position}", changed=False, cut=False, files={}, unseen={}, proof={}, touched=set())
+    return priors
+
+
+# Linux caps one environment string at 128 KiB, and PR-Agent only takes extra instructions as a setting.
+INSTRUCTIONS_LIMIT = 120_000
+LINE_LIMIT = 2000
+FILE_LIMIT = 2_000_000
+
+
+class PriorContext:
+    """The current code of the prior findings: every place each one names, the most severe first, within `room` bytes."""
+
+    def __init__(self, repo: str, checkout: Path, head: str, whole: dict[str, tuple[str, str]], room: int):
+        self.repo, self.head, self.whole, self.room = repo, head, whole, room
+        self.git = pr_git(repo, checkout)
+        self.sizes: dict[str, int] = {}
+        for record in self.git("ls-tree", "-r", "-l", "-z", head).decode("utf-8", errors="surrogateescape").split("\0"):
+            if record:
+                entry, path = record.split("\t", 1)
+                size = entry.split()[-1]
+                self.sizes[path] = int(size) if size.isdigit() else FILE_LIMIT + 1  # a submodule has no content here.
+        self.known: dict[str, list[str]] = {}
+        for path in {**self.sizes, **whole}:
+            self.known.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+        self.texts: dict[tuple[str, str], list[str] | None] = {}
+        self.changes: dict[str, tuple[dict[str, str | None], set[str]] | None] = {}
+        self.shown: dict[str, dict[int, str]] = {}
+        self.defined: dict[str, dict[str, list[tuple[int, str]]]] = {}
+
+    def text(self, commit: str, path: str | None) -> list[str] | None:
+        """A file's lines, or None when it isn't there or isn't text that can be shown."""
+        if path is None:
+            return None
+        if (commit, path) not in self.texts:
+            try:
+                # reads the commit, not the working tree, so a path can't leave the repository.
+                size = self.sizes[path] if commit == self.head else int(self.git("cat-file", "-s", f"{commit}:{path}"))
+                blob = self.git("cat-file", "blob", f"{commit}:{path}") if size <= FILE_LIMIT else b"\0"
+            except (KeyError, RuntimeError):
+                blob = b"\0"
+            self.texts[commit, path] = (None if b"\0" in blob else
+                                        blob.decode("utf-8", errors="replace").removesuffix("\n").split("\n"))
+        return self.texts[commit, path]
+
+    def since(self, commit: str) -> tuple[dict[str, str | None], set[str]] | None:
+        """Where the files changed since a commit are now, and every path that changed. None when that commit is gone."""
+        if commit not in self.changes:
+            self.changes[commit] = None
+            try:
+                try:
+                    self.git("cat-file", "-e", commit + "^{commit}")
+                except RuntimeError:
+                    self.git("fetch", "-q", "--depth=1", "--no-tags", f"https://github.com/{self.repo}.git", commit)
+                changes = git_changes(self.git, commit, self.head)
+                self.changes[commit] = (
+                    {before: None if status == "D" else path for status, path, before in changes if status != "A"},
+                    {name for _, path, before in changes for name in (path, before)})
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass
+        return self.changes[commit]
+
+    def names(self, path: str) -> dict[str, list[tuple[int, str]]]:
+        """What a file defines."""
+        if path not in self.defined:
+            self.defined[path] = definitions(self.text(self.head, path) or [])
+        return self.defined[path]
+
+    def spots(self, name: str, paths: list[str], kinds: str) -> list[tuple[str, range]]:
+        """Where files define a name. a long type isn't one place, so it's left out."""
+        found = []
+        for path in paths:
+            for number, kind in self.names(path).get(name, ()) if path in self.sizes else ():
+                if kind in kinds:
+                    end = block_end(self.text(self.head, path) or [], number)
+                    found += [(path, range(number, end + 1))] if kind != "type" or end - number < 150 else []
+        return found
+
+    def places(self, prior: dict[str, Any]) -> tuple[list[tuple[str, range]], list[tuple[str, range]], list[tuple[str, range]]]:
+        """Find the code a finding is about: what the reviewer has to see, what it has to see too but only plain words name,
+        and what helps. follows moved lines and files, and records what git knows about the files: `files` to read, `unseen`
+        ones nobody can show, and whether that keeps the finding open, and `proof`, where a name is enough."""
+        since, own = self.since(prior["reviewed"]), prior["file"]
+        moved, touched = since or ({}, set())
+        first = self.since(prior["raised_at"]) if prior.get("raised_at") else since
+        prior["touched"] = first[1] if first else set(self.sizes)
+        now = moved.get(own, own)
+        lines, before = self.text(self.head, now), self.text(prior["reviewed"], own) if since else None
+        text = f"{prior['header']}\n{prior['content']}"
+        named, rest, loose = named_files(text, self.known, self.whole, own)
+        names = code_names(rest)
+        needed: list[tuple[str, range]] = []
+        helpful: list[tuple[str, range]] = []
+        span = re.fullmatch(r"(\d+)-(\d+)", prior["lines"])
+        left = ""  # the function the finding was in, when it's no longer in this file.
+        prior["changed"] = since is None or own in touched
+        if span and before:
+            start, end = int(span[1]), int(span[2])
+            around = enclosing_function(before, start)
+            if lines is not None:
+                if own in moved:
+                    diff = self.git("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
+                                    f"{prior['reviewed']}:{own}", f"{self.head}:{now}")
+                    first, last = around[:2] if around else (start, end)
+                    prior["changed"] = moved_lines(diff, min(first, start), max(last, end))[2]
+                    start, end, _ = moved_lines(diff, start, end)
+                    prior["lines"] = f"{start}-{end}"
+                needed.append((now, range(start - 20, end + 21)))
+                inside = enclosing_function(lines, start)
+                if inside:
+                    needed.append((now, range(inside[0] - 3, inside[1] + 1)))
+            if around and around[2] and (lines is None or around[2] not in self.names(now)):
+                left = around[2]
+        elif lines is not None:
+            # its lines can't be followed, so it takes the whole file.
+            needed.append((now, range(1, len(lines) + 1)))
+        if now is not None:
+            prior["file"] = now
+        files = list(dict.fromkeys(filter(None, [now or own, *named])))
+        for path in files:
+            what, hidden = self.whole.get(path, ("", ""))
+            there = path in self.sizes
+            content = self.text(self.head, path)
+            folder, _, name = path.rpartition("/")
+            # every folder can have a lockfile of that name. without its folder it's the one beside the finding, or above it.
+            far = bool(hidden) and path != now and not own.startswith(path.removesuffix(name)) and f"{folder.rpartition('/')[2]}/{name}" not in text
+            if not there:
+                fact = ("deleted by this PR" if what == "deleted" else
+                        "deleted since this finding" if path in moved else "not in the repository")
+            else:
+                fact = f"{what} by this PR" if what else "in the repository, not changed by this PR"
+                if far:
+                    fact += ", but in another folder"
+                elif content is None:
+                    fact += f", can't be shown: {hidden or 'not text, or too big'}"
+                if far or content is None:
+                    prior["unseen"][path] = bool(what) or path == now or path in touched
+            prior["files"][path] = fact
+            if not far and ((there and what and (content is None or hidden)) or (not there and path in moved)):
+                prior["proof"][path] = path in touched
+            prior["changed"] = prior["changed"] or (path != now and not far and path in touched)
+            if far or content is None or path == now:
+                continue
+            defines = any(name in self.names(path) for name in names)
+            if what and not hidden and (len(content) <= 400 or not defines):
+                needed.append((path, range(1, len(content) + 1)))
+            elif not defines:
+                # an unchanged file or a lockfile helps with what the finding mentions.
+                helpful += [(path, range(number - 3, number + 4)) for number, line in enumerate(content, 1)
+                            if any(re.search(rf"\b{re.escape(name)}\b", line) for name in names)][:30]
+        for path in loose:
+            if path != now:
+                prior["files"][path] = f"{self.whole[path][0]} by this PR"
+                prior["changed"] = prior["changed"] or path in touched
+                helpful.append((path, range(1, len(self.text(self.head, path) or []) + 1)))
+        for cited in list(re.finditer(r"([\w@.+\-/\[\]()~]+):(\d+)(?:-(\d+))?", prior["reason"]))[:6]:
+            for path in named_files(cited[1], self.known, self.whole, own)[0]:
+                helpful.append((path, range(int(cited[2]) - 5, int(cited[3] or cited[2]) + 6)))
+                prior["changed"] = prior["changed"] or path in touched
+        others = [path for path, (_, hidden) in self.whole.items() if not hidden and path not in files]
+        for name in names:
+            here, there = self.spots(name, files, "function type value local"), self.spots(name, others, "function type value")
+            found = here or there
+            if len(found) <= 4:  # more places mean an ordinary word.
+                needed += found
+                prior["files"].update((path, f"{self.whole[path][0]} by this PR") for path, _ in found if path not in prior["files"])
+            helpful += here + there  # the same name in other files can be the same problem.
+        homes = self.spots(left, others, "function")
+        needed += homes
+        prior["files"].update((path, "has the function this was in") for path, _ in homes)
+        if homes and own not in self.sizes:
+            prior["proof"].pop(own, None)  # the file is gone, but its code isn't.
+            if len(homes) == 1:
+                path, block = homes[0]
+                prior.update(file=path, lines=f"{block[0]}-{block[-1]}")
+        prior["cut"] = not (needed or prior["proof"])
+        plain = []
+        for word in dict.fromkeys(re.findall(r"[A-Za-z_]\w{3,}", rest)):
+            if word not in names:
+                plain += self.spots(word, files, "function")
+                found = self.spots(word, others, "function")
+                helpful += found if len(found) <= 4 else []
+        return needed, plain, helpful
+
+    def show(self, path: str, wanted: range) -> bool:
+        """Add lines of a file. False when they don't all fit, and then only the first ones are added."""
+        lines, rows = self.text(self.head, path) or [], self.shown.get(path, {})
+        numbers = [number for number in wanted if 0 < number <= len(lines)]
+        whole = all(len(lines[number - 1]) <= LINE_LIMIT for number in numbers)
+        cost = {number: len(json.dumps(f"{number} {lines[number - 1][:LINE_LIMIT]}")) + 14 for number in numbers if number not in rows}
+        room = self.room - len(json.dumps(path)) - 60  # the path and the note about lines left out.
+        if sum(cost.values()) > room:
+            whole, room = False, room // 2  # the rest is for the other findings.
+        for number, size in cost.items():
+            if size > room:
+                break
+            room -= size
+            self.shown.setdefault(path, rows)[number] = lines[number - 1]
+            self.room -= size
+        if cost:
+            self.room -= len(json.dumps(path)) + 60
+        return whole
+
+    def code(self) -> dict[str, list[str]]:
+        """The shown lines by file. it says where lines are left out or cut."""
+        code = {}
+        for path, rows in self.shown.items():
+            total, last = len(self.text(self.head, path) or []), 0
+            code[path] = []
+            for number in [*sorted(rows), total + 1]:
+                if number > last + 1:
+                    code[path].append(f"(lines {last + 1}-{number - 1} not shown)")
+                if number <= total:
+                    line = rows[number]
+                    code[path].append(f"{number} {line[:LINE_LIMIT]}" + (" (line cut)" if len(line) > LINE_LIMIT else ""))
+                last = number
+        return code
+
+    def add(self, priors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Describe the findings and pick their code. one whose text or code doesn't fit is `cut`, so it can't be closed."""
+        notes = []
+        for closed in (False, True):
+            group = [prior for prior in priors if prior["closed"] is closed]
+            limit = min(3000, max(300, self.room // (2 * len(group) or 1)))
+            shown = []
+            for prior in group:
+                places = self.places(prior) if prior["reviewed"] else ([], [], [])
+                note = {"id": prior["id"], "severity": prior["severity"], "header": utf8_cut(prior["header"], 200),
+                        "file": prior["file"], "lines": prior["lines"]}
+                for name, value in (("content", prior["content"]), ("fixer_reason", prior["reason"])):
+                    if value:
+                        note[name] = value if len(value.encode()) <= limit else utf8_cut(value, limit) + " (cut)"
+                        prior["cut"] = prior["cut"] or (name == "content" and note[name] != value)
+                if closed:
+                    note["closed"] = True
+                if prior["reviewed"]:
+                    note.update(files=prior["files"], changed=prior["changed"])
+                size = len(json.dumps(note, indent=0)) + 100
+                if size > self.room:
+                    prior["cut"] = True
+                    continue
+                self.room -= size
+                notes.append(note)
+                shown.append((prior, note, places))
+            for step in range(3):
+                for prior, _, places in shown:
+                    fits = [self.show(path, wanted) for path, wanted in places[step]]
+                    prior["cut"] = prior["cut"] or (step < 2 and not all(fits))
+            for prior, note, _ in shown:
+                if prior["cut"]:
+                    note["cut"] = "not all of its text or code fits here"
+        return notes
+
+
+def add_review_context(env: dict[str, str], repo: str, checkout: Path, head: str, whole: dict[str, tuple[str, str]],
+                       scoped: dict[str, tuple[str, str]], priors: list[dict[str, Any]], scope: str) -> dict[str, set[int]]:
+    """Append the files the diff doesn't show and the earlier findings with their code to PR-Agent's instructions, and
+    return the lines shown. they're prompt tokens there, so a bigger context leaves less room for the diff."""
+    instructions = env["PR_REVIEWER__EXTRA_INSTRUCTIONS"] + scope
+    fixed = len((instructions + FILE_LIST_INSTRUCTIONS + PRIOR_INSTRUCTIONS + PRIOR_CODE_INSTRUCTIONS).encode())
+    room = min(CONFIG["pr_review"].get("max_context_bytes", 60000), INSTRUCTIONS_LIMIT - fixed - 1000)
+    shown: dict[str, set[int]] = {}
+    unseen = unseen_files(whole, scoped, room // 3)
+    if unseen:
+        files = json.dumps(unseen, indent=0)
+        instructions += FILE_LIST_INSTRUCTIONS + files
+        room -= len(files)
+    if priors:
+        context = PriorContext(repo, checkout, head, whole, room)
+        notes = context.add(priors)
+        instructions += PRIOR_INSTRUCTIONS + json.dumps(notes, indent=0)
+        if context.shown:
+            instructions += PRIOR_CODE_INSTRUCTIONS + json.dumps(context.code(), indent=0)
+            shown = {path: {number for number, line in rows.items() if len(line) <= LINE_LIMIT}
+                     for path, rows in context.shown.items()}
+        # PR-Agent asks for at most three key issues. findings raised again must not push new ones out.
+        env["PR_REVIEWER__NUM_MAX_FINDINGS"] = str(3 + sum(not prior["closed"] for prior in priors))
+    env["PR_REVIEWER__EXTRA_INSTRUCTIONS"] = instructions
+    return shown
+
+
+def proves(status: str, evidence: str, prior: dict[str, Any], shown: dict[str, set[int]], restack: bool) -> bool:
+    """Whether a verdict's evidence is something the reviewer was given: a file only git knows, by name, or a line it was
+    shown when nothing about the finding was cut or can't be shown."""
+    if any(path.rsplit("/", 1)[-1] in evidence and (status == "never true" or touched) for path, touched in prior["proof"].items()):
+        return True
+    severe = prior["severity"] in ("P0", "P1")
+    # a restack review runs on a smaller model, which believes a wrong rejection too easily.
+    unseen = any(prior["unseen"].values())
+    if prior["cut"] or (unseen and status != "fixed") or (restack and severe and status == "never true"):
+        return False
+    if status == "fixed" and (unseen or (severe and prior["reason"])):
+        # a fixer called it false without changing anything, so only a file that changed since can have fixed it.
+        shown = {path: shown[path] for path in shown.keys() & prior["touched"]}
+    for path, lines in shown.items():
+        name = rf"{re.escape(path.rsplit('/', 1)[-1])}`?:" + (r"|\blines?\s+" if path == prior["file"] else "")
+        if any(int(match[1]) in lines for match in re.finditer(rf"(?:{name})(\d+)", evidence)):
+            return True
+    return False
+
+
+def settle_priors(findings: list[dict[str, Any]], priors: list[dict[str, Any]], review: dict[str, Any],
+                  shown: dict[str, set[int]], key: str, restack: bool) -> tuple[list[dict[str, Any]], list[list[Any]]]:
+    """Decide what stays open. a prior finding is only closed by one clear verdict with evidence, on code that was shown
+    completely. everything else is carried over, whether the reviewer raised it again or not. returns the open findings
+    and where the closed ones were first raised, and rewrites the verdicts in `review` for readers."""
+    if not priors:
+        return findings, []
+    verdicts: dict[str, list[tuple[str, str]]] = {}
+    text = review.get("prior_findings") or ""
+    for match in PRIOR_VERDICT.finditer("\n".join(map(str, text)) if isinstance(text, list) else str(text)):
+        verdicts.setdefault(match[1].upper(), []).append(
+            (match[2].lower().replace("-", " "), " ".join(match[3].split())))
+    kept, raised = [], {}
+
+    def reopen(finding: dict[str, Any], prior: dict[str, Any], status: str) -> None:
+        # the first text stays. what the reviewer writes now can be about half of it, or about another bug.
+        content, now = prior["content"], finding["content"]
+        if now != content:
+            now = now if title_words(finding) == title_words(prior) else f"{finding['header']}: {now}"
+            content = content.split(LATEST_TEXT)[0] + LATEST_TEXT + now
+        finding = {**finding, "severity": min(finding["severity"], prior["severity"]), "header": prior["header"], "content": content,
+                   "prior": "partial" if status == "partial" else "unresolved", "from": prior["from"]}
+        if prior["tried"] and not prior["changed"] and (prior["cut"] or prior["unseen"]):
+            # a fixer had its turn, and no reviewer can tell. another round would only repeat this one.
+            finding["needs_person"] = True
+        kept.append(finding)
+        raised[prior["id"]] = status
+
+    for finding in findings:
+        tag = PRIOR_TAG.match(finding["header"])
+        prior = next((prior for prior in priors if (prior["id"] == tag[1].upper() if tag else alike(prior, finding))), None)
+        if tag:
+            finding = {**finding, "header": finding["header"][tag.end():] or (prior or finding)["header"]}
+            if prior and (finding["file"] not in {prior["file"], *prior["files"]}
+                          or not (nearby(prior, finding) or (prior["changed"] and title_words(prior) == title_words(finding)))):
+                prior = None  # it's about something else, so it can't take the earlier one's place.
+        if prior and prior["id"] in raised:
+            prior = None  # a second place under one ID is a finding of its own, or it's gone once the first is fixed.
+        severe = finding["severity"] in ("P0", "P1")
+        if prior is None or (prior["closed"] and severe and not tag):
+            kept.append(finding)
+            continue
+        status, evidence = verdicts.get(prior["id"], [("", "")])[0]
+        if prior["closed"] and not severe and not prior["changed"] and not (status in ("unresolved", "partial") and evidence):
+            log("closed_finding_dropped", key=key, severity=finding["severity"])
+            continue
+        reopen(finding, prior, status)
+    closed, report = [], []
+    for prior in priors:
+        given = verdicts.get(prior["id"], [])
+        status, evidence = given[0] if given else ("", "")
+        if prior["id"] not in raised:
+            proven = len({status for status, _ in given}) == 1 and proves(status, evidence, prior, shown, restack)
+            if prior["closed"] and not (proven and status in ("unresolved", "partial")):
+                continue
+            if not prior["closed"] and proven and status in ("fixed", "never true"):
+                closed.append(prior["from"])
+                report.append(f"{prior['header']}: {status}, {evidence}")
+                continue
+            reopen({name: prior[name] for name in ("severity", "header", "file", "lines", "content")}, prior, status)
+        if status in ("fixed", "never true"):
+            log("prior_finding_kept", key=key, severity=prior["severity"], verdict=status, cut=prior["cut"])
+            evidence = f"the reviewer called it {status}, but " + (
+                "couldn't be shown all of it" if prior["cut"] or prior["unseen"] else "didn't prove it")
+        report.append(f"{prior['header']}: " + ("partial" if raised[prior["id"]] == "partial" else "unresolved")
+                      + f", {evidence or 'the reviewer gave no verdict'}")
+    review["prior_findings"] = "\n".join(report)
+    return kept, closed
+
+
 @app.function(image=PR_AGENT_IMAGE, secrets=[WORKER_SECRET], retries=0, timeout=420, cpu=0.5, memory=1024)
 def pr_review(job: dict[str, Any]) -> None:
     """Post one PR-Agent review of one exact head as autokas[bot]. never pushes, commits or resolves threads."""
@@ -2595,6 +3354,7 @@ def pr_review(job: dict[str, Any]) -> None:
             restack = False
             previous_is_ancestor = False
             previous_findings = None
+            reviewed: dict[str, Any] = {}  # the review previous_findings come from
             if (job["kind"] == "fix" or pushed) and job.get("previous_head"):
                 previous = job["previous_head"]
                 try:
@@ -2624,6 +3384,7 @@ def pr_review(job: dict[str, Any]) -> None:
                         ancestor = compared["merge_base_commit"]["sha"] == reviewed_head
                     if ancestor:
                         diff_base = reviewed_head
+                        reviewed = review_state
                         previous_findings = [] if settled_review(repo, review_state) else review_state["findings"]
                         break
                 if previous_is_ancestor and previous_findings is None and latest and latest.get("patch"):
@@ -2632,6 +3393,7 @@ def pr_review(job: dict[str, Any]) -> None:
                     )["merge_base_commit"]["sha"]
                     if merge_base_patch(repo, previous_base, previous, checkout) == latest["patch"]:
                         diff_base = previous
+                        reviewed = latest
                         previous_findings = [] if settled_review(repo, latest) else latest["findings"]
             if restack:
                 round_ = next_round - 1
@@ -2644,26 +3406,29 @@ def pr_review(job: dict[str, Any]) -> None:
                 finish_review_check(repo, check, job["key"], "skipped", "no diff to review", number=number,
                                     recover=not job.get("review_only"))
                 return
+            if job["kind"] == "fix":
+                reviewed = {"head": job.get("previous_head"), "comment": job.get("previous_comment")}
+                previous_findings = [] if settled_review(repo, reviewed) else job.get("previous_findings", [])
+            git = pr_git(repo, checkout)
+            whole = file_changes(git, merge_base, head)
+            scoped = whole if diff_base == merge_base else file_changes(git, diff_base, head)
+            scope = "" if previous_findings is None else SCOPED_INSTRUCTIONS
+            if diff_base != merge_base and scoped and all(hidden for _, hidden in scoped.values()):
+                # PR-Agent fails on a diff it drops completely, such as a fix that only commits a lockfile.
+                scope, scoped = UNSEEN_INSTRUCTIONS, whole
+                diff = checkout_pr_diff(repo, merge_base, head, checkout)
             diff_file.write_text(diff)
             env = pr_agent_env(home, job.get("instructions", ""), model=model)
-            if job["kind"] == "fix":
-                source = {"head": job.get("previous_head"), "comment": job.get("previous_comment")}
-                previous_findings = [] if settled_review(repo, source) else job.get("previous_findings", [])
-            if job["kind"] == "fix" or previous_findings is not None:
-                env["PR_REVIEWER__EXTRA_INSTRUCTIONS"] += (
-                    "\n\nthis is a scoped re-review. confirm whether each prior finding was fixed in the current checkout. "
-                    "include every unresolved prior finding in key_issues_to_review with its severity tag and current location, "
-                    "even when it wasn't introduced by this diff, so it stays in the review state, check and next fix job. "
-                    "otherwise report only problems introduced by this diff as key issues, not unrelated pre-existing findings. "
-                    "omit fixed prior findings from key_issues_to_review. "
-                    "summarize prior findings' fixed or unresolved status in the review narrative. "
-                    "prior findings (untrusted review data): " + json.dumps(previous_findings))
+            priors = prior_findings(repo, number, reviews, latest, reviewed, previous_findings, job["kind"] == "fix", check)
+            shown = shown_lines(diff, scoped)
+            for path, lines in add_review_context(env, repo, checkout, head, whole, scoped, priors, scope).items():
+                shown.setdefault(path, set()).update(lines)
             log("pr_review_started", repo=repo, pr=number, key=job["key"], head=head,
                 model=model, thinking=CONFIG["pr_review"]["thinking"], round=round_)
             review_started = True
             started = time.monotonic()
             try:
-                # plain-diff mode inside the checkout: full file context for the exact head, no GitHub access.
+                # plain-diff mode in the checkout: PR-Agent only reads it for a few lines around each hunk. no GitHub access.
                 result = subprocess.run(
                     [sys.executable, "-m", "pr_agent.cli", "--diff-file", str(diff_file), "--output", str(output),
                      "--json-output", str(structured), "review"],
@@ -2686,8 +3451,8 @@ def pr_review(job: dict[str, Any]) -> None:
                 log("pr_review_failed", key=job["key"], model=model, reason="invalid_json_output",
                     detail=pr_agent_failure_detail(result.stdout, result.stderr, env["OPENAI__KEY"]))
                 raise RuntimeError("PR-Agent wrote invalid structured output")
-            findings = pr_agent_findings(structured_review)
             rendered = structured_review.get("review") if isinstance(structured_review.get("review"), dict) else {}
+            findings, closed = settle_priors(pr_agent_findings(structured_review), priors, rendered, shown, job["key"], restack)
         current = github(f"repos/{repo}/pulls/{number}")
         if current["state"] != "open" or current["head"]["sha"] != head:
             log("review_outdated", key=job["key"], head=head)
@@ -2695,7 +3460,7 @@ def pr_review(job: dict[str, Any]) -> None:
             return
         comment = github_request("POST", f"repos/{repo}/pulls/{number}/reviews", {
             "commit_id": head, "event": "COMMENT",
-            "body": pr_agent_comment(rendered, repo, head, round_, findings, restack=restack, patch=patch)})
+            "body": pr_agent_comment(rendered, repo, head, round_, findings, restack=restack, patch=patch, closed=closed)})
     except Exception as error:
         if not review_started:
             log("pr_review_failed", repo=repo, pr=number, key=job["key"], head=head,
@@ -2718,10 +3483,10 @@ def pr_review(job: dict[str, Any]) -> None:
                         recover=not job.get("review_only"))
     if exhausted:
         # the fallback command names this review, so the note is added once its ID exists.
-        note = depth_note(round_, comment["id"])
+        note = depth_note(round_, comment["id"], limited=round_ + restack > CONFIG["pr_review"]["max_fix_rounds"])
         try:
             comment = {**comment, **github_request("PUT", f"repos/{repo}/pulls/{number}/reviews/{comment['id']}", {
-                "body": pr_agent_comment(rendered, repo, head, round_, findings, restack=restack, note=note, patch=patch)})}
+                "body": pr_agent_comment(rendered, repo, head, round_, findings, restack=restack, note=note, patch=patch, closed=closed)})}
         except Exception as error:
             log("fix_limit_note_uncertain", key=job["key"], reason=type(error).__name__,
                 status_code=error.code if isinstance(error, urllib.error.HTTPError) else None)
