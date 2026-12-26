@@ -62,6 +62,19 @@
   "model": "railway-codex/gpt-6.1-sol",
   "thinking": "medium",
   "service_tier": "priority",
+  "fix_routes": {
+    "quick": {
+      "model": "railway-codex/gpt-6.1-sol",
+      "thinking": "medium",
+      "service_tier": "priority",
+      "max_findings": 3
+    },
+    "deep": {
+      "model": "railway-codex/gpt-6.1-sol",
+      "thinking": "high",
+      "service_tier": "priority"
+    }
+  },
   "jarvis_url": "",
   "jarvis_owner": "",
   "tools": [

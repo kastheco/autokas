@@ -76,9 +76,19 @@ a fix job starts from CodeRabbit or Cursor findings, or from an autokas review's
 5. omp fixes what's still valid, commits as `autokas[bot]` in Conventional Commits form, pushes and posts one outcome comment covering every finding.
 6. the container exits, and the job directory goes with it.
 
+each fix job gets a route from the PR's autokas review history. code decides it, not a model, and it sets how hard the fixer works:
+
+| route | when | what changes |
+| --- | --- | --- |
+| `deep` | a finding is P0 or P1, was only half fixed, came back after a fix attempt, or is new in a file that already had one in this PR | the fixer names the rule behind the findings and fixes every place that breaks it in the PR's own code, and what the PR breaks elsewhere. when the real fix needs a redesign or a decision, it stops and says so |
+| `quick` | a first round with only P2 findings, at most `fix_routes.quick.max_findings` of them (default `3`) | only its model settings |
+| `normal` | everything else, and all CodeRabbit and Cursor findings | nothing |
+
+the hardest finding decides for the whole job. only findings at or above `pr_review.fix_severity` count, also from earlier rounds. `fix_routes` in the config can give each route its own `model`, `thinking` and `service_tier`, and anything missing uses the top-level value.
+
 a confirmed fix publication from any supported reviewer—coderabbit, cursor bugbot, cursor security reviewer or autokas—schedules a native review pinned to the exact confirmed head. external-reviewer fixes use an ordinary review; autokas fixes preserve the pr-agent round and prior-finding metadata.
 
-every outcome comment uses one layout: a heading with a status icon (✅ fixed, 🚫 rejected, ⛔ blocked, ❓ uncertain, ↩️ already fixed) and the commit, one line per finding, a **needs you** line when the owner has to decide something, then checks and reasoning in collapsed sections.
+every outcome comment uses one layout: a heading with a status icon (✅ fixed, 🚫 rejected, ⛔ blocked, ❓ uncertain, ↩️ already fixed) and the commit, one line per finding, a **needs you** line when the owner has to decide something, then checks and reasoning in collapsed sections. the footer links the run and names the fix route.
 
 Cursor's Bugbot and Security Reviewer both post as `cursor[bot]`. a Security Reviewer finding carries a `CURSOR_AUTOMATION_ID` marker and an "Agentic Security Review" heading. review summaries and issue comments from either bot never start finding jobs. CodeRabbit uses its review prompt first and falls back to the joined inline prompts. its failed pre-merge checks are dropped, because they judge the PR's scope, not its code.
 
