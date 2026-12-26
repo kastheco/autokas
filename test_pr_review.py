@@ -1940,6 +1940,19 @@ class PRReviewStackTests(unittest.TestCase):
                  "deleted.py": ("deleted", ""), "hidden.py": ("added", "filtered")}
         self.assertEqual(runner.shown_lines(diff, files), {"docs/notes.md": {1, 2, 500}, "rows.py": {9}})
 
+    def test_source_separators_do_not_hide_later_diff_hunks(self):
+        for separator in ("\v", "\f", "\r", "\x85", "\u2028", "\u2029"):
+            for prefix in (" ", "+", "-"):
+                with self.subTest(separator=repr(separator), prefix=prefix):
+                    counts = {" ": "-1,2 +1,2", "+": "-1 +1,2", "-": "-1,2 +1"}[prefix]
+                    diff = ("--- a/rows.py\n+++ b/rows.py\n"
+                            f"@@ {counts} @@\n{prefix}before{separator}+tail\n context\n"
+                            "@@ -500 +500 @@\n-old\n+new\n"
+                            "--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-old\n+new\n")
+                    expected = {1, 500} if prefix == "-" else {1, 2, 500}
+                    self.assertEqual(runner.shown_lines(diff, {"rows.py": ("changed", ""), "other.py": ("changed", "")}),
+                                     {"rows.py": expected, "other.py": {1}})
+
     def test_a_p0_that_was_closed_wrongly_comes_back(self):
         self.first_review(self.issue("[P0] Lost rows", 50))
         self.outcome(("🚫", "🟥 P0 lost rows", "can't happen."))
@@ -2105,6 +2118,19 @@ class PRReviewStackTests(unittest.TestCase):
         self.commit("other.py", "other = 1\n")
         _, state = self.rereview(prior="F1 never true: this PR added app.tgz")
         self.assertEqual(state["findings"], [])
+
+    def test_name_proof_cannot_hide_another_changed_unseen_file(self):
+        (self.smoke.checkout / "app.tgz").write_bytes(b"\0\1")
+        (self.smoke.checkout / "web").mkdir()
+        (self.smoke.checkout / "web/pnpm-lock.yaml").write_text("lock: 1\n")
+        self.git(["add", "-A"])
+        self.first_review(self.issue("[P1] Missing package and lockfile", 50,
+                                     content="`app.tgz` and `pnpm-lock.yaml` aren't in this PR"))
+        self.commit("other.py", "other = 1\n")
+        [note], state = self.rereview(prior="F1 never true: this PR added app.tgz")
+        self.assertNotIn("cut", note)
+        self.assertEqual(note["files"]["web/pnpm-lock.yaml"], "added by this PR, but in another folder")
+        self.assertEqual(self.open(state), [("P1", "Missing package and lockfile", "50-50", "unresolved")])
 
     def test_only_the_lockfile_beside_a_finding_disproves_a_missing_one(self):
         def lock(app, text):

@@ -2649,7 +2649,7 @@ def shown_lines(diff: str, files: dict[str, tuple[str, str]]) -> dict[str, set[i
     shown: dict[str, set[int]] = {}
     path = ""
     old_left = new_left = 0
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if old_left or new_left:
             if line.startswith(" "):
                 old_left -= 1
@@ -3238,11 +3238,16 @@ def proves(status: str, evidence: str, prior: dict[str, Any], shown: dict[str, s
     if not cited and (bare := re.match(r"^lines?\s+(\d+)\b", evidence)) and not re.search(r"\w[./]\w", evidence):
         # only a bare line reference can mean the finding's own file.
         cited = [(prior["file"], int(bare[1]))]
-    if any(path in prior["proof"] and (status == "never true" or path in prior["touched"]) for path, _ in cited):
-        return True
+    name_proof = any(path in prior["proof"] and (status == "never true" or path in prior["touched"]) for path, _ in cited)
     severe, unseen = prior["severity"] in ("P0", "P1"), any(prior["unseen"].values())
-    # a restack review runs on a smaller model, which believes a wrong rejection too easily.
-    if (unseen and status != "fixed") or (restack and severe and status == "never true"):
+    if status != "fixed" and any(required for path, required in prior["unseen"].items() if path not in prior["proof"]):
+        return False
+    # a restack may reject a severe missing-file claim by git facts, but not by a model's reading of code.
+    if restack and severe and status == "never true" and not name_proof:
+        return False
+    if name_proof:
+        return True
+    if unseen and status != "fixed":
         return False
     if status == "fixed":
         files |= prior["elsewhere"]
