@@ -2907,7 +2907,7 @@ def prior_findings(repo: str, number: int, history: dict[str, dict[str, Any]], l
     heads = {review["comment"]: review["head"] for review in reviews}
     for position, prior in enumerate(priors, 1):
         prior["raised_at"] = heads.get(prior["from"][0])
-        prior.update(id=f"F{position}", changed=False, cut=False, files={}, unseen={}, proof={}, touched=set())
+        prior.update(id=f"F{position}", changed=False, cut=False, files={}, unseen={}, proof={}, touched=set(), review_touched=set())
     return priors
 
 
@@ -2993,6 +2993,7 @@ class PriorContext:
         moved, touched = since or ({}, set())
         first = self.since(prior["raised_at"]) if prior.get("raised_at") else since
         prior["touched"] = first[1] if first else set(self.sizes)
+        prior["review_touched"] = touched
         now = moved.get(own, own)
         lines, before = self.text(self.head, now), self.text(prior["reviewed"], own) if since else None
         text = f"{prior['header']}\n{prior['content']}"
@@ -3045,7 +3046,7 @@ class PriorContext:
                 if far or content is None:
                     prior["unseen"][path] = bool(what) or path == now or path in touched
             prior["files"][path] = fact
-            if not far and ((there and what and (content is None or hidden)) or (not there and path in moved)):
+            if not far and ((there and (what or path in touched) and (content is None or hidden)) or (not there and path in moved)):
                 prior["proof"][path] = path in touched
             prior["changed"] = prior["changed"] or (path != now and not far and path in touched)
             if far or content is None or path == now:
@@ -3191,19 +3192,39 @@ def add_review_context(env: dict[str, str], repo: str, checkout: Path, head: str
 def proves(status: str, evidence: str, prior: dict[str, Any], shown: dict[str, set[int]], restack: bool) -> bool:
     """Whether a verdict's evidence is something the reviewer was given: a file only git knows, by name, or a line it was
     shown when nothing about the finding was cut or can't be shown."""
-    if any(path.rsplit("/", 1)[-1] in evidence and (status == "never true" or touched) for path, touched in prior["proof"].items()):
-        return True
+    if prior["cut"]:
+        return False
     severe = prior["severity"] in ("P0", "P1")
+    rejected_fix = status == "fixed" and severe and prior["reason"]
+    by_name: dict[str, list[str]] = {}
+    for path in prior["files"].keys() | prior["proof"].keys() | shown.keys():
+        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+    for match in re.finditer(r"[\w@.+\-/\[\]()~]*[\w)]", evidence):
+        path = match[0]
+        while path.startswith("(") and path.count("(") > path.count(")"):
+            path = path[1:]
+        while path.endswith(")") and path.count(")") > path.count("("):
+            path = path[:-1]
+        if "/" not in path:
+            paths = by_name.get(path, [])
+            if len(paths) != 1:
+                continue
+            path = paths[0]
+        if (path in prior["proof"] and (status == "never true" or prior["proof"][path])
+                and (not rejected_fix or path in prior["review_touched"])):
+            return True
     # a restack review runs on a smaller model, which believes a wrong rejection too easily.
     unseen = any(prior["unseen"].values())
-    if prior["cut"] or (unseen and status != "fixed") or (restack and severe and status == "never true"):
+    if (unseen and status != "fixed") or (restack and severe and status == "never true"):
         return False
-    by_name: dict[str, list[str]] = {}
+    by_name = {}
     for path in shown:
         by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
-    if status == "fixed" and (unseen or (severe and prior["reason"])):
-        # a fixer called it false without changing anything, so only a file that changed since can have fixed it.
+    if status == "fixed" and unseen:
         shown = {path: shown[path] for path in shown.keys() & prior["touched"]}
+    if rejected_fix:
+        # only a change after the applicable review can fix a rejected finding.
+        shown = {path: shown[path] for path in shown.keys() & prior["review_touched"]}
     for match in re.finditer(r"([\w@.+\-/\[\]()~]+)`?:(\d+)", evidence):
         path, number = match[1], int(match[2])
         # Only unmatched leading parentheses wrap a citation; balanced ones belong to its path.
@@ -3263,8 +3284,10 @@ def settle_priors(findings: list[dict[str, Any]], priors: list[dict[str, Any]], 
         if prior is None or (prior["closed"] and severe and not tag):
             kept.append(finding)
             continue
-        status, evidence = verdicts.get(prior["id"], [("", "")])[0]
-        if prior["closed"] and not severe and not prior["changed"] and not (status in ("unresolved", "partial") and evidence):
+        given = verdicts.get(prior["id"], [])
+        status, evidence = given[0] if given else ("", "")
+        proven = len({status for status, _ in given}) == 1 and proves(status, evidence, prior, shown, restack)
+        if prior["closed"] and not severe and not prior["changed"] and not (proven and status in ("unresolved", "partial")):
             log("closed_finding_dropped", key=key, severity=finding["severity"])
             continue
         reopen(finding, prior, status)

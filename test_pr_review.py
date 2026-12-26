@@ -2035,6 +2035,9 @@ class PRReviewStackTests(unittest.TestCase):
         cases = {
             "raised without evidence": (same, [prior], "", False),
             "raised with evidence": (same, [prior], "F2 unresolved: rows.py:60 still allows None", True),
+            "raised with only a claim": (same, [prior], "F2 unresolved: the fixer is wrong", False),
+            "raised with an unshown line": (same, [prior], "F2 partial: rows.py:1000 is wrong", False),
+            "raised with conflicting verdicts": (same, [prior], "F2 unresolved: rows.py:60 allows None\nF2 fixed: rows.py:60 is guarded", False),
             "raised without its id": (same, ["[P2] Nullable row"], "", False),
             "only a verdict": (same, [], "F2 unresolved: rows.py:60 still allows None", True),
             "only a claim": (same, [], "F2 unresolved: it's still there", False),
@@ -2158,6 +2161,60 @@ class PRReviewStackTests(unittest.TestCase):
         self.commit("rows.py", self.rows(line_5="row_5 = keep(5)"))
         [note], state = self.rereview(prior="F1 fixed: rows.py:50 gets a kept row")
         self.assertEqual((note["changed"], state["findings"]), (False, []))
+
+    def test_rejected_fix_evidence_must_follow_the_applicable_review(self):
+        self.first_review(self.issue("[P0] Lost rows", 50))
+        self.commit("rows.py", self.rows(line_50="row_50 = broken(50)"))
+        self.rereview(prior="F1 unresolved: rows.py:50 still drops rows")
+        self.outcome(("🚫", "🟥 P0 lost rows", "can't happen."))
+        self.commit("other.py", "other = 1\n")
+        _, state = self.rereview(prior="F1 fixed: rows.py:50 keeps rows")
+        self.assertEqual(self.open(state), [("P0", "Lost rows", "50-50", "unresolved")])
+        self.commit("other.py", "other = 2\n")
+        _, state = self.rereview(prior="F1 never true: rows.py:50 keeps rows")
+        self.assertEqual(state["findings"], [])
+
+    def test_restoring_a_binary_to_the_base_can_close_its_finding(self):
+        self.git(["checkout", "pr1"])
+        (self.smoke.checkout / "logo.png").write_bytes(b"\0base")
+        self.git(["add", "logo.png"])
+        self.git(["commit", "-m", "base logo"])
+        self.git(["checkout", "pr2"])
+        self.git(["merge", "pr1", "--no-edit"])
+        (self.smoke.checkout / "logo.png").write_bytes(b"\0broken")
+        self.git(["add", "logo.png"])
+        self.first_review(self.issue("[P2] Broken logo", 1, "logo.png"))
+        self.commit("other.py", "other = 1\n")
+        _, state = self.rereview(prior="F1 fixed: logo.png was restored")
+        self.assertEqual(self.open(state), [("P2", "Broken logo", "1-1", "unresolved")])
+        self.git(["checkout", "pr1", "--", "logo.png"])
+        self.git(["commit", "-m", "restore logo"])
+        [note], state = self.rereview(prior="F1 fixed: logo.png was restored")
+        self.assertNotIn("cut", note)
+        self.assertEqual(state["findings"], [])
+
+    def test_cut_binary_findings_cannot_close_by_name(self):
+        (self.smoke.checkout / "app.tgz").write_bytes(b"\0package")
+        self.git(["add", "app.tgz"])
+        self.first_review(self.issue("[P2] Missing package", 1, "app.tgz", "missing package " * 400))
+        self.commit("other.py", "other = 1\n")
+        [note], state = self.rereview(prior="F1 never true: app.tgz was added")
+        self.assertIn("cut", note)
+        self.assertEqual(self.open(state), [("P2", "Missing package", "1-1", "unresolved")])
+
+    def test_name_evidence_requires_an_exact_or_unique_file_reference(self):
+        prior = {"severity": "P2", "reason": "", "cut": False, "unseen": {}, "file": "api/pp.py",
+                 "proof": {"api/pp.py": True, "web/pp.py": False}, "files": {}, "touched": {"api/pp.py"}}
+        for evidence, expected in (("app.py:12 was fixed", False), ("other/pp.py is gone", False),
+                                   ("pp.py is gone", False), ("web/pp.py is gone", False),
+                                   ("api/pp.py is gone", True), ("(`api/pp.py`).", True)):
+            with self.subTest(evidence=evidence):
+                self.assertEqual(runner.proves("fixed", evidence, prior, {}, False), expected)
+        prior["proof"] = {"api/pp.py": True}
+        self.assertTrue(runner.proves("fixed", "pp.py was deleted", prior, {}, False))
+        self.assertFalse(runner.proves("fixed", "pp.py was deleted", prior, {"web/pp.py": {12}}, False))
+        prior.update(cut=True)
+        self.assertFalse(runner.proves("fixed", "api/pp.py was deleted", prior, {}, False))
 
     def test_a_restack_review_cannot_overrule_a_p1_with_words(self):
         (self.smoke.checkout / "app.tgz").write_bytes(b"\0\1")
