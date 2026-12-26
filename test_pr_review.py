@@ -2082,6 +2082,9 @@ class PRReviewStackTests(unittest.TestCase):
     def test_citations_only_close_findings_for_an_exact_or_unique_shown_path(self):
         cases = (("api/rows.py:50", False, True), ("rows.py:50", False, False),
                  ("web/rows.py:50", True, False), ("`web/rows.py`:50", True, False),
+                 ("(web/rows.py:50)", True, False), ("((web/rows.py:50))", True, False),
+                 ("(`web/rows.py`:50)", True, False), ("(rows.py:50)", False, False),
+                 ("(rows.py:50)", True, True), ("(other/web/rows.py:50)", True, True),
                  ("rows.py:50", True, True), ("api/rows.py:50", True, False),
                  ("other/web/rows.py:50", True, True), ("line 50", True, False))
         for citation, both, kept in cases:
@@ -2102,6 +2105,22 @@ class PRReviewStackTests(unittest.TestCase):
                 _, state = self.rereview(prior=f"F1 fixed: {citation} keeps it")
                 self.assertEqual(self.open(state), [("P2", "Lost rows", "50-50", "unresolved")] * kept
                                  + [("P3", "Slow loop", "50-50", "unresolved")] * both)
+
+    def test_parentheses_in_filenames_are_not_citation_punctuation(self):
+        for path in ("(web)/rows.py", "web/(views)/rows.py", "web/rows(old).py"):
+            for wrapped in (False, True):
+                with self.subTest(path=path, wrapped=wrapped):
+                    self.doCleanups()
+                    self.setUp()
+                    (self.smoke.checkout / path).parent.mkdir(parents=True, exist_ok=True)
+                    self.commit(path, self.rows())
+                    self.publish()
+                    self.answer = {"key_issues_to_review": [self.issue("[P2] Lost rows", 50, file=path)]}
+                    self.review()
+                    self.commit("other.py", "other = 1\n")
+                    citation = f"({path}:50)" if wrapped else f"{path}:50"
+                    _, state = self.rereview(prior=f"F1 fixed: {citation} keeps it")
+                    self.assertEqual(self.open(state), [])
 
     def test_a_new_bug_with_the_title_of_a_rejected_one_is_kept(self):
         for severity, line, kept in (("P0", 90, True), ("P2", 90, True), ("P0", 12, True), ("P2", 12, False)):

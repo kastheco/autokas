@@ -3206,6 +3206,9 @@ def proves(status: str, evidence: str, prior: dict[str, Any], shown: dict[str, s
         shown = {path: shown[path] for path in shown.keys() & prior["touched"]}
     for match in re.finditer(r"([\w@.+\-/\[\]()~]+)`?:(\d+)", evidence):
         path, number = match[1], int(match[2])
+        # Only unmatched leading parentheses wrap a citation; balanced ones belong to its path.
+        while path.startswith("(") and path.count("(") > path.count(")"):
+            path = path[1:]
         if "/" not in path:
             paths = by_name.get(path, [])
             if len(paths) != 1:
