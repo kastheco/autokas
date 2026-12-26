@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import runner
+from test_merge_gate import PendingStore
 from test_queue_ack import REPO
 from smoke_helper import GitOmpSmoke
 
@@ -1818,6 +1819,57 @@ class PRReviewStackTests(unittest.TestCase):
         self.assertEqual((finding["header"], finding["content"]), (
             "SQL injection", "lines 50 and 80 build the query from the name.\n\nin the latest review: Query from a name: nothing changed."))
 
+    def routed_fix(self, status, launched=False, file="rows.py", restack=False, second=False):
+        """Raise a P2 again in a real later review and take the fix job it posts through the real router. `launched` says
+        whether a fixer started on the first review, `second` adds another issue under the same ID."""
+        self.doCleanups()
+        self.setUp()
+        self.first_review(self.issue("[P2] Slow loop", 60))
+        store, coding = PendingStore(), Mock()
+        coding.return_value.run.spawn.return_value = Mock(object_id="coding")
+        if launched:
+            with patch.object(runner, "CLAIMS", store):
+                runner.record_tried_findings(self.dispatched[0], self.comments[0]["body"])
+        reviewed = self.git(["rev-parse", "pr2"])
+        self.git(["mv", "-k", "rows.py", file])
+        (self.smoke.checkout / file).write_text("import os\n" + self.rows())
+        self.git(["add", "-A"])
+        self.git(["commit", "-m", "change rows", *(["--amend"] if restack else [])])
+        issues = [self.issue("[P2] [F1] Slow loop", line, file) for line in ([61, 90] if second else [61])]
+        prior = f"F1 {status}: line 61 still loops"
+        if restack:
+            self.publish()
+            self.answer = {"key_issues_to_review": issues, "prior_findings": prior}
+            self.review(previous=reviewed)
+            state = runner.pr_agent_review_state(self.comments[-1]["body"])
+        else:
+            _, state = self.rereview(*issues, prior=prior)
+        self.assertEqual([(finding.get("prior"), finding["file"]) for finding in state["findings"]],
+                         [(status, file), (None, file)][:len(issues)])
+        self.assertEqual(bool(state.get("restack")), restack)
+
+        def github(path):
+            review = re.fullmatch(rf"repos/{REPO}/pulls/42/reviews/(\d+)", path)
+            return next(comment for comment in self.comments if comment["id"] == int(review[1])) if review else self.github(path)
+
+        with (patch.object(runner, "github", side_effect=github), patch.object(runner, "CLAIMS", store),
+              patch.object(runner, "PRWorker", coding), patch.object(runner, "REPO_WORKERS", {})):
+            runner.worker.local(self.dispatched[-1])
+        [call] = coding.return_value.run.spawn.call_args_list
+        return call.args[0]["route"], call.args[0]["route_reason"]
+
+    def test_a_later_reviews_marks_route_its_fix_job(self):
+        tried = ("deep", "raised again after a fix attempt")
+        for review, expected in ((dict(status="partial"), ("deep", "half-fixed finding")),
+                                 (dict(status="unresolved", launched=True), tried),
+                                 (dict(status="unresolved", launched=True, file="table.py"), tried),
+                                 (dict(status="unresolved", launched=True, restack=True), tried),
+                                 (dict(status="unresolved", restack=True), ("normal", "later round")),
+                                 (dict(status="unresolved", second=True), ("deep", "new finding in a file with an earlier one")),
+                                 (dict(status="unresolved"), ("normal", "later round"))):
+            with self.subTest(**review):
+                self.assertEqual(self.routed_fix(**review), expected)
+
     def test_a_finding_shows_every_place_it_names(self):
         lookup = "def find_{0}(name):\n    return db.execute(f\"select * from {0} where name = '{{name}}'\")\n"
         self.commit("users.py", lookup.format("users"))
@@ -2282,6 +2334,7 @@ class FixPublicationTests(unittest.TestCase):
                     "reviewer": "pr_agent", "head": self.starting_head,
                     "prompt": runner.pr_agent_prompt(self.body), "key": "publication-race"}
         self.claims = {}
+        self.proxy_check = Mock()
 
     def git(self, args, cwd=None):
         return self.smoke.git(args, cwd=cwd or self.root).stdout.strip()
@@ -2348,6 +2401,8 @@ class FixPublicationTests(unittest.TestCase):
 
         def capture_omp(args, *, cwd, **kwargs):
             policy = Path(args[args.index("--append-system-prompt") + 1]).read_text()
+            self.policy = policy
+            self.roles = json.loads(Path(args[args.index("--config") + 1]).read_text())["modelRoles"]
             context = self.context = json.loads(policy.rsplit("Trusted job context:\n", 1)[1])
             if reported is not None:
                 Path(context["outcome_file"]).write_text("already handled\n" if movement == "handled" else reported + "\n")
@@ -2393,7 +2448,7 @@ class FixPublicationTests(unittest.TestCase):
               patch.dict(runner.os.environ, {"PATH": runner.os.defpath, "BUN_INSTALL": "/unused",
                                              "CLI_PROXY_API_KEY": "disposable-key"}, clear=True),
               patch.object(runner, "github_token", return_value="disposable-token"),
-              patch.object(runner, "check_proxy_model"),
+              patch.object(runner, "check_proxy_model", self.proxy_check),
               patch.object(runner, "github", side_effect=github),
               patch.object(runner, "github_request", self.requests),
               patch.object(runner.modal, "current_function_call_id", return_value="fc-fixer-outcome"),
@@ -2541,6 +2596,110 @@ class FixPublicationTests(unittest.TestCase):
         self.assertEqual([job["head"] for job in self.dispatched], [self.fix_head])
         self.assertIn("preempted", self.claims[receipt]["reason"])
         self.assertEqual(self.git(["show", f"{self.remote_head}:parser.py"], self.origin), "result = 'fixed'")
+
+    def assert_profile(self, launch, model, thinking, service_tier):
+        """The proxy check, model roles and omp flags of the latest run all name one profile."""
+        argv = launch["argv"]
+        self.assertEqual([argv[argv.index(flag) + 1] for flag in ("--model", "--thinking", "--service-tier")],
+                         [model, thinking, service_tier])
+        self.assertEqual(set(self.roles.values()), {model})
+        self.assertEqual(self.proxy_check.call_args.args[0], model)
+
+    def test_preempted_deep_fixer_restarts_on_its_route(self):
+        self.finalizations()
+        self.job.update(route="deep", route_reason="half-fixed finding")
+        self.queued_receipt()
+        deep = {"model": "railway-codex/claude-haiku-5-5", "thinking": "high", "service_tier": "default"}
+        with patch.object(runner, "FIX_ROUTES", {"deep": deep, "quick": {"thinking": "low"}}):
+            for preempted in (True, False):
+                with self.subTest(preempted=preempted):
+                    if preempted:
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.run_fix("unpublished", preempted=True, publish_outcome=False, reported=None)
+                    else:
+                        self.run_fix("exact")
+                    self.assert_profile(self.smoke.launches[-1], **deep)
+                    self.assertTrue(self.policy.startswith(runner.DEEP_FIX_POLICY))
+                    self.assertEqual((self.context["fix_route"], self.context["fix_route_reason"]),
+                                     ("deep", "half-fixed finding"))
+        self.assertEqual(len(self.smoke.launches), 2)
+
+    def test_route_settings_fall_back_to_the_top_level_profile(self):
+        base = {key: runner.CONFIG[key] for key in ("model", "thinking", "service_tier")}
+        cases = ((None, {}, base), ("quick", {}, base), ("deep", {}, base),
+                 ("normal", {"deep": {"thinking": "high"}}, base),
+                 ("deep", {"deep": {"thinking": "high"}}, {**base, "thinking": "high"}))
+        for route, routes, expected in cases:
+            with self.subTest(route=route, routes=routes), patch.object(runner, "FIX_ROUTES", routes):
+                if route:
+                    self.job.update(route=route, route_reason="later round")
+                self.claims.clear()
+                self.run_fix("unpublished")
+                self.assert_profile(self.smoke.launches[-1], **expected)
+                self.assertEqual(self.policy.startswith(runner.DEEP_FIX_POLICY), route == "deep")
+                self.assertEqual(self.context.get("fix_route"), route)
+
+    def run_review_fix(self, *findings):
+        """Launch one fixer for a review of the starting head, without publishing anything."""
+        self.body = runner.pr_agent_marker(self.starting_head, 1, list(findings))
+        self.job.update(prompt=runner.pr_agent_prompt(self.body), key=f"review-of-{findings[-1]['file']}")
+        self.run_fix("unpublished")
+
+    def next_route(self, claims, finding, first):
+        """The route of a later round in which only this finding was raised again. `first` is where it was raised first."""
+        state = {"head": "9" * 40, "round": 2, "findings": [{**finding, "severity": "P2", "prior": "unresolved", "from": first}]}
+        with patch.object(runner, "CLAIMS", claims):
+            return runner.fix_route({**self.job, "head": state["head"]}, state)
+
+    def test_repeated_finding_is_deep_only_if_a_launched_fixer_had_it(self):
+        fixed, noted, waiting, repeated = (
+            {"severity": severity, "header": "h", "file": "parser.py", "lines": "1-1", "content": "c", **extra}
+            for severity, extra in (("P2", {}), ("P3", {}), ("P1", {"needs_person": True}),
+                                    ("P2", {"prior": "unresolved", "from": [700, 4]})))
+        self.run_review_fix(fixed, noted, waiting, repeated)
+        tried = ("deep", "raised again after a fix attempt")
+        for first, expected in (([777, 0], tried), ([777, 1], ("normal", "later round")), ([777, 2], ("normal", "later round")),
+                                ([777, 3], ("normal", "later round")), ([700, 4], tried)):
+            with self.subTest(first=first):
+                self.assertEqual(self.next_route(self.claims, fixed, first), expected)
+        self.assertEqual(self.next_route({}, fixed, [777, 0]), ("normal", "later round"))
+
+    def test_every_fixer_of_a_pr_counts_as_tried(self):
+        first, second = ({"severity": "P2", "header": "h", "file": file, "lines": "1-1", "content": "c"}
+                         for file in ("parser.py", "lexer.py"))
+        self.run_review_fix(first)
+        self.run_review_fix({**first, "severity": "P3"}, second)
+        for finding, position in ((first, [777, 0]), (second, [777, 1])):
+            with self.subTest(file=finding["file"]):
+                self.assertEqual(self.next_route(self.claims, finding, position), ("deep", "raised again after a fix attempt"))
+
+    def test_unwritable_tried_findings_never_stop_the_fixer(self):
+        class Unwritable(dict):
+            def __setitem__(self, key, value):
+                if key.startswith("fix-tried:"):
+                    raise ConnectionError("dict unavailable")
+                super().__setitem__(key, value)
+
+        self.claims = Unwritable()
+        self.run_fix("exact")
+        self.assertEqual(self.labels, ["fixing", "fixed"])
+        self.assertIn("fix_tried_uncertain", [event for event, _ in self.logs])
+
+    def test_runner_written_outcomes_name_the_route(self):
+        self.job.update(route="quick", route_reason="small first round")
+        self.run_fix("exact", publish_outcome=False)
+        self.assertIn(" · quick</sub>", self.requests.call_args.args[2]["body"])
+
+    def test_preempted_outcome_names_the_route(self):
+        self.job.update(route="quick", route_reason="small first round")
+        self.finalizations()
+        self.queued_receipt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_fix("exact", preempted=True, publish_outcome=False, reported=None)
+        self.run_fix("exact")
+        [body] = [call.args[2]["body"] for call in self.requests.call_args_list if call.args[0] == "POST"]
+        self.assertIn("preempted after publishing", body)
+        self.assertIn(" · quick</sub>", body)
 
     def test_preemption_after_earlier_handling_reconciles_without_replaying_omp(self):
         outcome = self.earlier_fix()
