@@ -1047,6 +1047,9 @@ def renamed_files(repo: str, old: str, head: str) -> dict[str, str]:
         if error.code != 404:
             raise
         return {}  # a force-push can make the old reviewed commit unavailable.
+    # GitHub caps comparison files at 300, and pagination can't recover omitted entries.
+    if len(compared.get("files", [])) >= 300:
+        raise ValueError("comparison rename history may be incomplete")
     return {file["previous_filename"]: file["filename"] for file in compared.get("files", [])
             if file["status"] == "renamed"}
 
@@ -1108,6 +1111,8 @@ def fix_route(job: dict[str, Any], state: dict[str, Any] | None) -> tuple[str, s
         return "normal", "later round"
     if len(findings) > FIX_ROUTES.get("quick", {}).get("max_findings", 3):
         return "normal", "too many findings for quick"
+    if any(finding["severity"] != "P2" for finding in findings):
+        return "normal", "not only P2 findings"
     return "quick", "small first round"
 
 
