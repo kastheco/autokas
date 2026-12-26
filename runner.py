@@ -2853,10 +2853,12 @@ def prior_findings(repo: str, number: int, history: dict[str, dict[str, Any]], l
             review = review["replaced"]
     reviews.sort(key=lambda review: review["comment"] or 0, reverse=True)
     reasons = {}
+    outcomes_uncertain = False
     if any(review["findings"] for review in reviews):
         try:
             reasons = fixer_reasons(repo, number, reviews)
         except Exception as error:
+            outcomes_uncertain = True
             log("fix_outcomes_uncertain", repo=repo, pr=number, reason=type(error).__name__)
 
     def first_raised(review: dict[str, Any], index: int, finding: dict[str, Any]) -> tuple[Any, ...]:
@@ -2890,19 +2892,21 @@ def prior_findings(repo: str, number: int, history: dict[str, dict[str, Any]], l
                            "tried": (tried and review is reviewed) or entry["reason"] is not None or bool(finding.get("needs_person"))})
     for first, entry in newest.items():
         finding, review = entry["finding"], entry["review"]
-        if not entry["reason"]:
+        if not entry["reason"] and not (outcomes_uncertain and finding["severity"] in ("P0", "P1")):
+            continue
+        closed = (finding["severity"] not in ("P0", "P1") or first in settled
+                  or bool(settled_review(repo, review, exclude_check=check)))
+        if not entry["reason"] and closed:
             continue
         twin = next((prior for prior in priors if alike(prior, finding)), None)
         if twin:
             # reviews from before `from` was recorded only tell by the place and title.
-            twin["reason"] = twin["reason"] or entry["reason"]
+            twin["reason"] = twin["reason"] or entry["reason"] or ""
             continue
-        closed = (finding["severity"] not in ("P0", "P1") or first in settled
-                  or bool(settled_review(repo, review, exclude_check=check)))
         # lower-severity rejections still need their code compared after they leave the latest review.
         compare = not closed or finding["severity"] in ("P2", "P3")
         priors.append({**finding, "from": list(first), "reviewed": review["head"] if compare else None,
-                       "reason": entry["reason"], "closed": closed, "tried": True})
+                       "reason": entry["reason"] or "", "closed": closed, "tried": True})
     priors.sort(key=lambda prior: (prior["closed"], prior["severity"]))
     heads = {review["comment"]: review["head"] for review in reviews}
     for position, prior in enumerate(priors, 1):
@@ -3089,7 +3093,9 @@ class PriorContext:
             if word not in names:
                 plain += self.spots(word, files, "function")
                 found = self.spots(word, others, "function")
-                helpful += found if len(found) <= 4 else []
+                if len(found) <= 4:
+                    plain += found
+                    prior["files"].update((path, f"{self.whole[path][0]} by this PR") for path, _ in found if path not in prior["files"])
         return needed, plain, helpful
 
     def show(self, path: str, wanted: range) -> bool:
@@ -3288,8 +3294,8 @@ def settle_priors(findings: list[dict[str, Any]], priors: list[dict[str, Any]], 
             continue
         given = verdicts.get(prior["id"], [])
         status, evidence = given[0] if given else ("", "")
-        proven = len({status for status, _ in given}) == 1 and proves(status, evidence, prior, shown, restack)
-        if prior["closed"] and not severe and not prior["changed"] and not (proven and status in ("unresolved", "partial")):
+        proven = len(given) == 1 and proves(status, evidence, prior, shown, restack)
+        if prior["closed"] and not prior["changed"] and not (proven and status in ("unresolved", "partial")):
             log("closed_finding_dropped", key=key, severity=finding["severity"])
             continue
         reopen(finding, prior, status)
@@ -3298,7 +3304,7 @@ def settle_priors(findings: list[dict[str, Any]], priors: list[dict[str, Any]], 
         given = verdicts.get(prior["id"], [])
         status, evidence = given[0] if given else ("", "")
         if prior["id"] not in raised:
-            proven = len({status for status, _ in given}) == 1 and proves(status, evidence, prior, shown, restack)
+            proven = len(given) == 1 and proves(status, evidence, prior, shown, restack)
             if prior["closed"] and not (proven and status in ("unresolved", "partial")):
                 continue
             if not prior["closed"] and proven and status in ("fixed", "never true"):

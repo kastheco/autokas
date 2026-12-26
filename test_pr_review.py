@@ -1766,6 +1766,8 @@ class PRReviewStackTests(unittest.TestCase):
                  "F1 fixed: no evidence of the problem is visible": True, "F1 fixed: rows.py:500 keeps it": True,
                  "F1 fixed: other.py:50 keeps it": True, "F9 fixed: rows.py:50 keeps it": True,
                  "F1 fixed: rows.py:50 keeps it\nF1 unresolved: rows.py:50 drops it": True,
+                 "F1 fixed: rows.py:50 keeps it\nF1 fixed: rows.py:500 keeps it": True,
+                 "F1 never true: rows.py:50 keeps it\nF1 never true: rows.py:500 keeps it": True,
                  "F1 unresolved: rows.py:50 still drops it": True}
         for prior, kept in cases.items():
             with self.subTest(prior):
@@ -1855,6 +1857,45 @@ class PRReviewStackTests(unittest.TestCase):
             notes, state = self.rereview(prior=verdicts)
         self.assertEqual([("cut" in note) for note in notes], [True, False])
         self.assertEqual([finding["header"] for finding in state["findings"]], ["Shell injection"])
+
+    def test_plain_word_functions_in_other_files_are_required_context(self):
+        self.commit("backup.py", "def archive(name):\n    shell(name)\n")
+        self.commit("restore.py", "def restore(name):\n    shell(name)\n" + "    value = 1\n" * 600)
+        self.first_review(self.issue("[P1] Shell injection", 2, "backup.py",
+                                     "archive passes the name to a shell, and so does restore."))
+        self.commit("other.py", "other = 1\n")
+        verdict = "F1 fixed: backup.py:2 is safe"
+        [note], state = self.rereview(prior=verdict)
+        self.assertEqual(note["files"]["restore.py"], "added by this PR")
+        self.assertNotIn("cut", note)
+        self.assertIn("2     shell(name)", self.shown()["restore.py"])
+        self.assertEqual(state["findings"], [])
+        self.comments.pop()
+        with patch.dict(runner.CONFIG["pr_review"], {"max_context_bytes": 6000}):
+            [note], state = self.rereview(prior=verdict)
+        self.assertIn("cut", note)
+        self.assertEqual([finding["header"] for finding in state["findings"]], ["Shell injection"])
+        self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
+
+    def test_closed_findings_need_change_or_one_proven_reopening_verdict(self):
+        for severity in runner.SEVERITIES:
+            for changed, verdict, kept in (
+                    (False, "", False),
+                    (False, "F1 unresolved: rows.py:50 drops rows", True),
+                    (False, "F1 unresolved: rows.py:500 drops rows", False),
+                    (False, "F1 unresolved: rows.py:50 drops rows\nF1 unresolved: rows.py:500 drops rows", False),
+                    (True, "", True)):
+                with self.subTest(severity=severity, changed=changed, verdict=verdict):
+                    prior = {"severity": severity, "header": "Lost rows", "file": "rows.py", "lines": "50-50",
+                             "content": "drops rows", "id": "F1", "from": [777, 0], "closed": True,
+                             "changed": changed, "cut": False, "files": {}, "proof": {}, "unseen": {},
+                             "reason": "", "tried": True}
+                    finding = {**{name: prior[name] for name in ("severity", "file", "lines", "content")},
+                               "header": "[F1 unresolved] Lost rows"}
+                    findings, closed = runner.settle_priors([finding], [prior], {"prior_findings": verdict},
+                                                            {"rows.py": {50}}, "test", False)
+                    self.assertEqual([finding["header"] for finding in findings], ["Lost rows"] * kept)
+                    self.assertEqual(closed, [])
 
     def test_code_that_moved_to_another_file_is_followed(self):
         batch = "def split(rows):\n    return rows[:-1]\n"
@@ -2044,7 +2085,7 @@ class PRReviewStackTests(unittest.TestCase):
             "raised without its id": (same, ["[P2] Nullable row"], "", False),
             "only a verdict": (same, [], "F2 unresolved: rows.py:60 still allows None", True),
             "only a claim": (same, [], "F2 unresolved: it's still there", False),
-            "worse than before": (same, ["[P1] [F2 unresolved] Nullable row"], "", True),
+            "higher severity without proof": (same, ["[P1] [F2 unresolved] Nullable row"], "", False),
             "code changed there": (("rows.py", self.rows(line_60="row_60 = None")), [prior], "", True),
             "cited code changed": (("rows.py", self.rows(line_90="row_90 = None")), [prior], "", True),
         }
@@ -2271,7 +2312,10 @@ class PRReviewStackTests(unittest.TestCase):
             return github(path)
 
         with patch.object(runner, "github", side_effect=unavailable):
-            self.rereview()
+            [note], state = self.rereview()
+        self.assertNotIn("closed", note)
+        self.assertEqual(self.open(state), [("P1", "Lost rows", "50-50", "unresolved")])
+        self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
         self.assertIn(("fix_outcomes_uncertain", {"repo": REPO, "pr": 42, "reason": "TimeoutError"}), self.logs)
         self.commit("other.py", "other = 3\n")
         [note], state = self.rereview()
