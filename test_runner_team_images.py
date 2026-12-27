@@ -134,6 +134,14 @@ class RunnerRevisionTests(unittest.TestCase):
                 if module._CONFIG_DIRECTORY is not None:
                     module._CONFIG_DIRECTORY.cleanup()
 
+    def test_wrong_fix_route_stops_the_import_that_every_deploy_starts_with(self) -> None:
+        path = self.checkout / "config.json"
+        config = json.loads(path.read_text())
+        config["fix_routes"]["deep"]["model"] = "railway-codex/not-in-the-catalogue"
+        path.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "fix_routes.deep.model"), self.imported_runner(local=True):
+            self.fail("the runner must not import with a wrong fix route")
+
     def stage_runtime(self, local) -> None:
         for name in ("runner.py", "linear_intake.py", "consult.py", "kas-voice-profile.md"):
             shutil.copyfile(self.checkout / name, self.runtime / name)
