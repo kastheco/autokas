@@ -55,6 +55,8 @@ class GateGitHub(ReviewGitHub):
             check = {**data, "id": self.next_check, "app": {"slug": runner.CONFIG["github_app"]["name"]}}
             self.checks[check["id"]] = check
             return Response(copy.deepcopy(check))
+        if path.startswith(f"repos/{REPO}/check-runs/") and method == "GET":
+            return Response(copy.deepcopy(self.checks[int(path.rsplit("/", 1)[1])]))
         if path.startswith(f"repos/{REPO}/check-runs/") and method == "PATCH":
             check = self.checks[int(path.rsplit("/", 1)[1])]
             check.update(json.loads(request.data))
@@ -226,6 +228,32 @@ class FixLifecycleTests(unittest.TestCase):
         runner.finish_review_check(REPO, check, "current-review", "success", "no findings", number=42)
         self.finalize(self.jobs[-1], "blocked")
         self.assertEqual(self.api.checks[check]["output"]["title"], "fix blocked")
+
+    def test_blocked_settlement_stays_failed_after_fix_completion(self):
+        self.deliver()
+        head = self.api.pr["head"]["sha"]
+        check = runner.start_review_check(REPO, head, "settled:777")
+        runner.finish_review_check(REPO, check, "settle", "success", "adjudicated",
+                                   external_id="settled:777", number=42)
+        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
+        self.finalize(self.jobs[-1])
+        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
+        runner.finish_review_check(REPO, check, "settle-again", "success", "adjudicated",
+                                   external_id="settled:777", number=42)
+        self.assertEqual(self.api.checks[check]["conclusion"], "success")
+
+    def test_legacy_held_settlement_is_not_restored(self):
+        self.deliver()
+        head = self.api.pr["head"]["sha"]
+        check = runner.start_review_check(REPO, head, "settled:777")
+        runner.finish_review_check(REPO, check, "settle", "success", "adjudicated",
+                                   external_id="settled:777", number=42)
+        self.store.put(f"held-review:{REPO}:42:{check}", {
+            "head": head, "check": check,
+            "payload": {"status": "completed", "conclusion": "success",
+                        "output": {"title": "adjudicated", "summary": "adjudicated"}}})
+        self.finalize(self.jobs[-1])
+        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
 
     def test_expired_work_reconciles_through_serialized_recovery(self):
         self.deliver()
