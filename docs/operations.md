@@ -203,6 +203,8 @@ review the plan before running `npm run railway:apply`. merge the proxy wrapper 
 
 edit `.railway/proxy.yaml` for proxy settings. `railway.ts` reads and embeds that file in the start command, expanding only `${CLI_PROXY_API_KEY}` and `${WARP_PROXY_API_KEY}` inside the running container. don't put credentials in the YAML. a config apply redeploys the service with the updated YAML.
 
+Railway encodes both keys as YAML Unicode escapes before expansion, using the same UTF-8 encoding pipeline as the Render startup script. quotes, backslashes and whitespace survive unchanged. missing, empty or unsuccessfully encoded keys stop startup before the config is written. with Node 22.6 or newer, run `npm run test:proxy` after `npm ci` to check key roundtrips through the generated startup command.
+
 `WARP_PROXY_API_KEY` is the key Warp's `kas-proxy` endpoint uses. autokas and everything else use `CLI_PROXY_API_KEY`. code in a Warp run can read Warp's key, so to cut it off, change `WARP_PROXY_API_KEY`, redeploy, and put the new value in Warp under admin > models > `kas-proxy`. the other key keeps working.
 
 `gpt-6-astra` keeps the existing fast tier (`service_tier: priority`). `gpt-6-astra-ultrafast` uses `service_tier: ultrafast`; its later override wins over the wildcard priority rule. cliproxyapi v8.0.27 does not select accounts by ultrafast entitlement. expose that alias only on an independently verified ultrafast-capable account with `PATCH /v8/management/credentials/fields`, setting `model_aliases` to `[{"name":"gpt-6-astra","alias":"gpt-6-astra-ultrafast","fork":true}]` for that credential's `name`. leave other credentials unchanged and do not add a global oauth alias.
