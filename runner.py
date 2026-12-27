@@ -981,8 +981,8 @@ def pr_agent_review_state(body: str) -> dict[str, Any] | None:
 
 
 def pr_agent_history(repo: str, number: int) -> tuple[int, dict[str, dict[str, Any]], dict[str, Any] | None]:
-    """Read the next counted round, reviewed heads and latest state from bot-authored reviews."""
-    highest = 0
+    """Read the next fix round, reviewed heads and latest state from bot-authored reviews."""
+    next_round = 1
     reviews: dict[str, dict[str, Any]] = {}
     latest = None
     for page in range(1, 1000):
@@ -1001,10 +1001,11 @@ def pr_agent_history(repo: str, number: int) -> tuple[int, dict[str, dict[str, A
                           "replaced": reviews.pop(head, None)}
                 reviews[head] = latest
             round_ = state.get("round")
-            if not state.get("restack") and type(round_) is int and round_ > highest:
-                highest = round_
+            if not state.get("restack") and type(round_) is int:
+                # a round is used up only by a review that gave a fixer work, not by a clean one or one past the limit.
+                next_round = max(next_round, round_ + bool(pr_agent_prompt(comment["body"])))
         if len(batch) < 100:
-            return highest + 1, reviews, latest
+            return next_round, reviews, latest
     raise RuntimeError("PR-Agent review history exceeds the review pagination limit")
 
 
@@ -1862,7 +1863,7 @@ def settled_review(repo: str, state: dict[str, Any], *, exclude_check: int | Non
 
 
 def settle_review(job: dict[str, Any]) -> None:
-    """Record human adjudication without rewriting the reviewer or starting a fixer."""
+    """Pass the check of one reviewed head on a person's word, without rewriting the review or starting a fixer."""
     repo, number = job["repo"], job["pr"]
     if job.get("author_type") != "User" or not job.get("reason", "").strip():
         log("review_settle_unauthorized", key=job["key"])
@@ -1891,8 +1892,12 @@ def settle_review(job: dict[str, Any]) -> None:
         log("review_settle_outdated", key=job["key"])
         return
     check = latest_review_check(repo, state["head"])
-    if (not check or check.get("status") != "completed" or check.get("conclusion") != "failure"
-            or check.get("details_url") != comment.get("html_url")):
+    settled = f"settled:{job['comment']}"
+    # an earlier settlement can still be red, when other fixes or findings were open. settling again tries once more.
+    if (not check or check.get("conclusion") == "success"
+            or check.get("external_id") != settled
+            and (check.get("status") != "completed" or check.get("conclusion") != "failure"
+                 or check.get("details_url") != comment.get("html_url"))):
         log("review_settle_invalid_check", key=job["key"])
         return
     conclusion, counts = review_conclusion(state["findings"])
@@ -1902,11 +1907,12 @@ def settle_review(job: dict[str, Any]) -> None:
     reason = "\n".join("> " + line for line in job["reason"].splitlines())
     summary = (f"[review]({comment['html_url']}) adjudicated false positive by @{job['author']}.\n\n"
                f"[original failed run]({check['html_url']}) · [settlement command]({job['source_url']})\n\n{reason}")
-    # Neutral passes required checks. adjudication must not clear the merge gate.
-    github_request("POST", f"repos/{repo}/check-runs", {
-        "name": REVIEW_CHECK, "head_sha": state["head"], "status": "completed", "conclusion": "failure",
-        "external_id": f"settled:{job['comment']}", "details_url": job["source_url"],
-        "output": {"title": title, "summary": summary}})
+    settlement = start_review_check(repo, state["head"], settled)
+    if settlement is None:
+        raise RuntimeError("the settlement check couldn't be created")
+    # work was recovered above, and this already runs in the serialized worker, so the gate must not call it again.
+    finish_review_check(repo, settlement, job["key"], "success", title, details_url=job["source_url"],
+                        external_id=settled, number=number, strict=True, recover=False, summary=summary)
     log("review_settled", key=job["key"], head=state["head"], comment=job["comment"])
 
 
@@ -3515,7 +3521,7 @@ def pr_review(job: dict[str, Any]) -> None:
                 conclusion, counts = review_conclusion(latest["findings"])
                 title = f"diff unchanged since {latest['head'][:7]}, review skipped · {counts}"
                 if settlement:
-                    conclusion, title = "failure", settlement["output"]["title"]
+                    conclusion, title = "success", settlement["output"]["title"]
                 elif settlement is None:
                     conclusion = "failure"
                     title = f"settlement status unknown, prior failure retained · {counts}"

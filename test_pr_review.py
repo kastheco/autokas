@@ -609,7 +609,7 @@ class PRReviewRunTests(unittest.TestCase):
                                       compare_bases={recent: base, reviewed: reviewed})
                 self.assertEqual(self.checkout.call_args.args[:3], (REPO, reviewed, HEAD))
                 self.assertEqual(raised(prior_notes(run.call_args.kwargs["env"]["PR_REVIEWER__EXTRA_INSTRUCTIONS"])), raised(findings))
-                self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], 3)
+                self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], 2)
 
     def test_failed_reviewed_ancestor_lookup_never_posts_a_passing_review(self):
         reviewed = "d" * 40
@@ -622,7 +622,7 @@ class PRReviewRunTests(unittest.TestCase):
         self.assertEqual(self.checks[-1][2]["conclusion"], "neutral")
 
     def test_restack_uses_configured_model_and_does_not_advance_the_budget(self):
-        previous = runner.pr_agent_marker("c" * 40, 2, [])
+        previous = runner.pr_agent_marker("c" * 40, 2, runner.pr_agent_findings({"review": {"key_issues_to_review": ISSUES}}))
         comments = {1: [{"body": previous, "user": runner.CONFIG["pr_agent"]}]}
         with patch.dict(runner.CONFIG["pr_review"], restack_model="railway-codex/custom-restack"):
             run = self.run_review(self.push_job(), comments=comments, prior_merge_base=MERGE_BASE)
@@ -640,7 +640,8 @@ class PRReviewRunTests(unittest.TestCase):
 
     def test_restack_at_the_cap_reports_findings_without_starting_a_fix(self):
         cap = runner.CONFIG["pr_review"]["max_fix_rounds"]
-        comments = {1: [{"body": runner.pr_agent_marker("c" * 40, cap, []), "user": runner.CONFIG["pr_agent"]}]}
+        findings = runner.pr_agent_findings({"review": {"key_issues_to_review": ISSUES}})
+        comments = {1: [{"body": runner.pr_agent_marker("c" * 40, cap, findings), "user": runner.CONFIG["pr_agent"]}]}
         self.run_review(self.push_job(), comments=comments, prior_merge_base=MERGE_BASE)
         self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], cap)
         self.assertEqual(self.dispatched, [])
@@ -658,7 +659,22 @@ class PRReviewRunTests(unittest.TestCase):
         comments = [{"body": runner.pr_agent_marker(HEAD, 2, []), "user": runner.CONFIG["pr_agent"]},
                     {"body": runner.pr_agent_marker(HEAD, 99, [], restack=True), "user": runner.CONFIG["pr_agent"]}]
         with patch.object(runner, "github", return_value=comments):
-            self.assertEqual(runner.pr_agent_round(REPO, 42), 3)
+            self.assertEqual(runner.pr_agent_round(REPO, 42), 2)
+
+    def test_only_a_review_that_started_a_fixer_uses_up_a_round(self):
+        cap = runner.CONFIG["pr_review"]["max_fix_rounds"]
+        real, low = ([finding] for finding in runner.pr_agent_findings({"review": {"key_issues_to_review": ISSUES}}))
+        for name, reviews, expected in (
+                ("no review yet", [], 1), ("clean pushes", [(1, [])] * 6, 1), ("below the threshold", [(1, low)], 1),
+                ("one fix, then clean pushes", [(1, real), (2, []), (2, [])], 2), ("two fixes", [(1, real), (2, real)], 3),
+                ("only a person can tell", [(2, [{**real[0], "needs_person": True}])], 2),
+                ("clean at the last round", [(cap, [])], cap), ("the last fix", [(cap, real)], cap + 1),
+                ("past the limit", [(cap, real), (cap + 1, real), (cap + 1, real)], cap + 1)):
+            with self.subTest(name):
+                comments = [{"body": runner.pr_agent_marker(HEAD, round_, findings), "user": runner.CONFIG["pr_agent"]}
+                            for round_, findings in reviews]
+                with patch.object(runner, "github", return_value=comments):
+                    self.assertEqual(runner.pr_agent_round(REPO, 42), expected)
 
     def test_queued_push_superseded_by_a_new_head_cancels_its_check(self):
         self.run_review({**self.push_job(), "head": "d" * 40})
@@ -702,8 +718,10 @@ class PRReviewRunTests(unittest.TestCase):
         self.checkout.assert_not_called()
 
     def test_manual_reviews_keep_the_pr_budget_across_pages_and_older_rounds(self):
+        findings = runner.pr_agent_findings({"review": {"key_issues_to_review": ISSUES}})
+
         def comment(round_, user=None):
-            return {"body": runner.pr_agent_marker("c" * 40, round_, []),
+            return {"body": runner.pr_agent_marker("c" * 40, round_, findings),
                     "user": user or runner.CONFIG["pr_agent"]}
 
         cap = runner.CONFIG["pr_review"]["max_fix_rounds"]
@@ -715,7 +733,7 @@ class PRReviewRunTests(unittest.TestCase):
         self.assertEqual(self.dispatched, [])
         comments[2].append({"body": body, "user": runner.CONFIG["pr_agent"]})
         self.run_review(self.command_job(), comments=comments)
-        self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], cap + 2)
+        self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], cap + 1)
         self.assertEqual(self.dispatched, [])
         self.assertEqual(self.checkout.call_args.args[:3], (REPO, MERGE_BASE, HEAD))
 
@@ -745,7 +763,7 @@ class PRReviewRunTests(unittest.TestCase):
         }
         with patch.object(runner, "github", side_effect=paths.__getitem__) as github:
             round_, heads, latest = runner.pr_agent_history(REPO, 42)
-        self.assertEqual((round_, heads[HEAD]["comment"], latest["comment"]), (3, 777, 777))
+        self.assertEqual((round_, heads[HEAD]["comment"], latest["comment"]), (2, 777, 777))
         self.assertEqual([call.args[0] for call in github.call_args_list],
                          [f"repos/{REPO}/pulls/42/reviews?per_page=100&page={page}" for page in (1, 2)])
         with patch.object(runner, "github", return_value=[]) as github:
@@ -1462,7 +1480,7 @@ class PRReviewStackTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.comments), 1)
 
-    def test_settled_unchanged_patch_keeps_merge_gate_until_a_real_review(self):
+    def test_settled_unchanged_patch_passes_until_a_real_review(self):
         self.review()
         first = self.comments[0]
         state = runner.pr_agent_review_state(first["body"])
@@ -1478,7 +1496,7 @@ class PRReviewStackTests(unittest.TestCase):
         self.publish()
         self.pr["base"]["ref"] = "main"
         self.review(previous=old_head)
-        self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
+        self.assertEqual(self.checks[-1][2]["conclusion"], "success")
         self.assertEqual(self.checks[-1][2]["output"]["title"], title)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.comments), 1)
@@ -1503,7 +1521,7 @@ class PRReviewStackTests(unittest.TestCase):
         equivalent = self.git(["rev-parse", "pr2"])
         self.publish()
         self.review(previous=original)
-        self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
+        self.assertEqual(self.checks[-1][2]["conclusion"], "success")
         self.git(["checkout", "-B", "pr2", original])
         self.publish()
         request = self.request
@@ -1520,13 +1538,13 @@ class PRReviewStackTests(unittest.TestCase):
 
         with patch.object(runner, "github_request", side_effect=record_check):
             self.review(previous=equivalent)
-        self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
+        self.assertEqual(self.checks[-1][2]["conclusion"], "success")
         self.assertEqual(self.checks[-1][2]["output"]["title"], title)
         self.assertEqual(self.checks[-1][2]["details_url"], first["html_url"])
         self.git(["checkout", "-B", "pr2", equivalent])
         self.publish()
         self.review(previous=original)
-        self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
+        self.assertEqual(self.checks[-1][2]["conclusion"], "success")
         self.assertEqual(self.checks[-1][2]["output"]["title"], title)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.comments), 1)
@@ -1573,7 +1591,7 @@ class PRReviewStackTests(unittest.TestCase):
         self.publish()
         with patch.dict(runner.CONFIG["pr_review"], fix_severity=None):
             self.review(previous=original)
-        self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
+        self.assertEqual(self.checks[-1][2]["conclusion"], "success")
         self.assertEqual(self.checks[-1][2]["output"]["title"], title)
         self.assertEqual(len(self.calls), 1)
         self.commit("parser.py", "result = 'broken'\nnew_line = True\n")
@@ -3716,6 +3734,7 @@ class ReviewSettlementTests(unittest.TestCase):
                       "html_url": f"https://github.com/{REPO}/actions/runs/88"}
         self.checks = [self.check]
         self.permission = "write"
+        self.pending = False
         self.writes, self.claims = [], set()
 
     def github(self, path):
@@ -3731,6 +3750,10 @@ class ReviewSettlementTests(unittest.TestCase):
             return self.pr
         raise AssertionError(path)
 
+    def gate(self, recover, **kwargs):
+        self.assertFalse(recover)  # recovery calls the serialized worker, which is busy with this settlement.
+        return self.pending
+
     def deliver(self, body="!kas settle review 777 timestamp is valid", **kwargs):
         def claim(key, value, **options):
             if key in self.claims:
@@ -3738,10 +3761,15 @@ class ReviewSettlementTests(unittest.TestCase):
             self.claims.add(key)
             return True
 
-        def create(method, path, data):
+        def write(method, path, data):
             self.writes.append((method, path, copy.deepcopy(data)))
-            check = {**data, "id": 89, "app": self.check["app"], "html_url": "https://example/check/89"}
-            self.checks.append(check)
+            if method == "PATCH":
+                [check] = [check for check in self.checks if path.endswith(f"/check-runs/{check['id']}")]
+                check.update(data)
+            else:
+                number = max(check["id"] for check in self.checks) + 1
+                check = {**data, "id": number, "app": self.check["app"], "html_url": f"https://example/check/{number}"}
+                self.checks.append(check)
             return check
 
         def spawn(job):
@@ -3749,8 +3777,9 @@ class ReviewSettlementTests(unittest.TestCase):
             return Mock(object_id="local-settlement")
 
         with (patch.object(runner, "github", side_effect=self.github),
-              patch.object(runner, "github_request", side_effect=create),
-              patch.object(runner, "CLAIMS", Mock(put=Mock(side_effect=claim))),
+              patch.object(runner, "github_request", side_effect=write),
+              patch.object(runner, "review_fixes_pending", side_effect=lambda *args, **kwargs: self.gate(**kwargs)),
+              patch.object(runner, "CLAIMS", Mock(put=Mock(side_effect=claim), get=Mock(return_value=None))),
               patch.object(runner.worker, "spawn", side_effect=spawn),
               patch.object(runner, "PRWorker") as coding, patch.object(runner, "pr_review") as review,
               patch.object(runner, "log")):
@@ -3761,15 +3790,15 @@ class ReviewSettlementTests(unittest.TestCase):
             review.spawn.assert_not_called()
         return job
 
-    def test_human_writer_settlement_preserves_review_and_failure_and_claims_once(self):
+    def test_human_writer_settlement_passes_the_head_once_and_keeps_the_review_and_failure(self):
         original_comment, original_check = copy.deepcopy(self.comment), copy.deepcopy(self.check)
         for event in ("issue_comment", "pull_request_review_comment"):
             self.deliver(event=event)
-        self.assertEqual(len(self.writes), 1)
-        method, path, data = self.writes[0]
-        self.assertEqual((method, path), ("POST", f"repos/{REPO}/check-runs"))
+        self.assertEqual([(method, path) for method, path, _ in self.writes],
+                         [("POST", f"repos/{REPO}/check-runs"), ("PATCH", f"repos/{REPO}/check-runs/89")])
+        data = self.checks[-1]
         self.assertEqual((data["head_sha"], data["conclusion"], data["status"], data["external_id"]),
-                         (HEAD, "failure", "completed", "settled:777"))
+                         (HEAD, "success", "completed", "settled:777"))
         self.assertEqual(data["details_url"], f"https://github.com/{REPO}/pull/42#issuecomment-555")
         self.assertEqual(data["name"], "autokas review")
         self.assertEqual(data["output"]["title"],
@@ -3780,15 +3809,28 @@ class ReviewSettlementTests(unittest.TestCase):
         self.assertEqual(self.check, original_check)
         with patch.object(runner, "github", side_effect=self.github):
             latest = runner.latest_review_check(REPO, HEAD)
-        self.assertEqual(latest["conclusion"], "failure")
-        self.assertEqual(self.claims, {f"{REPO}:settle:command:555"})
+        self.assertEqual((latest["id"], latest["conclusion"]), (89, "success"))
+        self.assertIn(f"{REPO}:settle:command:555", self.claims)
+
+    def test_settlement_waits_for_open_fixes_and_can_be_repeated_until_it_passes(self):
+        def settle():
+            self.claims.clear()  # another comment
+            self.deliver()
+            return [(check["conclusion"], check.get("external_id")) for check in self.checks[1:]]
+
+        self.pending = True
+        held = ("failure", "settled:777")
+        self.assertEqual(settle(), [held])
+        self.assertEqual(self.checks[-1]["output"]["title"], "review fixes pending or unresolved")
+        self.pending = False
+        self.assertEqual(settle(), [held, ("success", "settled:777")])
+        self.assertEqual(settle(), [held, ("success", "settled:777")])  # nothing left to settle.
 
     def test_pending_fix_checks_do_not_hide_the_originating_review(self):
         self.checks.append({**self.check, "id": 501, "status": "in_progress", "conclusion": None,
                             "external_id": f"pending-fix:{REPO}:42:source", "details_url": None})
         self.deliver()
-        self.assertEqual(len(self.writes), 1)
-        self.assertEqual(self.writes[0][2]["external_id"], "settled:777")
+        self.assertEqual((self.checks[-1]["external_id"], self.checks[-1]["conclusion"]), ("settled:777", "success"))
 
     def test_pending_fix_checks_do_not_hide_a_settled_review(self):
         self.deliver()
@@ -3801,7 +3843,7 @@ class ReviewSettlementTests(unittest.TestCase):
 
     def test_refuses_invalid_authority_review_pr_and_check_without_writes(self):
         for case in ("read", "none", "author", "identity", "pr", "marker", "stale", "closed", "fork", "base",
-                     "missing", "success", "running", "link", "app", "check_head", "newer"):
+                     "missing", "success", "running", "link", "app", "check_head", "newer", "other settlement"):
             with self.subTest(case=case):
                 self.setUp()
                 if case in {"read", "none"}:
@@ -3834,6 +3876,8 @@ class ReviewSettlementTests(unittest.TestCase):
                     self.check["head_sha"] = "c" * 40
                 elif case == "newer":
                     self.checks.insert(0, {**self.check, "id": 99, "conclusion": "success"})
+                elif case == "other settlement":
+                    self.check.update(external_id="settled:778", details_url="https://example/settlement")
                 self.deliver()
                 self.assertEqual(self.writes, [])
 
@@ -3856,13 +3900,13 @@ class ReviewSettlementTests(unittest.TestCase):
     def test_alias_case_and_admin_authority(self):
         self.permission = "admin"
         self.deliver("@AUTOKAS SeTtLe ReViEw 777 adjudicated\nwith evidence")
-        self.assertIn("> adjudicated\n> with evidence", self.writes[0][2]["output"]["summary"])
+        self.assertIn("> adjudicated\n> with evidence", self.checks[-1]["output"]["summary"])
 
     def test_settlement_title_keeps_threshold_when_fixes_were_disabled_since_review(self):
         with patch.dict(runner.CONFIG["pr_review"], fix_severity=None):
             self.deliver()
-        self.assertEqual(self.writes[0][2]["conclusion"], "failure")
-        self.assertEqual(self.writes[0][2]["output"]["title"],
+        self.assertEqual(self.checks[-1]["conclusion"], "success")
+        self.assertEqual(self.checks[-1]["output"]["title"],
                          "adjudicated false positive by @kas · 1 P1, 1 P3, fix threshold None")
 
     def test_settlement_applies_only_until_a_new_same_app_review(self):
