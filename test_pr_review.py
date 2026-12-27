@@ -539,10 +539,13 @@ class PRReviewRunTests(unittest.TestCase):
         check = {"id": 88, "name": runner.REVIEW_CHECK, "head_sha": previous,
                  "status": "completed",
                  "app": {"slug": runner.CONFIG["github_app"]["name"]}, "external_id": "settled:777"}
-        for external_id, expected in (("settled:777", []), ("settled:778", findings), ("review", findings)):
-            with self.subTest(external_id=external_id):
+        for external_id, conclusion, expected in (("settled:777", "success", []),
+                                                   ("settled:777", "failure", findings),
+                                                   ("settled:778", "success", findings),
+                                                   ("review", "success", findings)):
+            with self.subTest(external_id=external_id, conclusion=conclusion):
                 run = self.run_review(self.push_job(), comments=comments,
-                                      review_checks=[{**check, "external_id": external_id}])
+                                      review_checks=[{**check, "external_id": external_id, "conclusion": conclusion}])
                 self.assertEqual(self.checkout.call_args.args[:3], (REPO, previous, HEAD))
                 instructions = run.call_args.kwargs["env"]["PR_REVIEWER__EXTRA_INSTRUCTIONS"]
                 self.assertEqual(raised(prior_notes(instructions)), raised(expected))
@@ -744,9 +747,12 @@ class PRReviewRunTests(unittest.TestCase):
         check = {"id": 87, "name": runner.REVIEW_CHECK, "head_sha": previous,
                  "status": "completed",
                  "app": {"slug": runner.CONFIG["github_app"]["name"]}}
-        for external_id, expected in (("settled:777", []), ("settled:778", findings), ("review", findings)):
-            with self.subTest(external_id=external_id):
-                run = self.run_review(job, review_checks=[{**check, "external_id": external_id}])
+        for external_id, conclusion, expected in (("settled:777", "success", []),
+                                                   ("settled:777", "failure", findings),
+                                                   ("settled:778", "success", findings),
+                                                   ("review", "success", findings)):
+            with self.subTest(external_id=external_id, conclusion=conclusion):
+                run = self.run_review(job, review_checks=[{**check, "external_id": external_id, "conclusion": conclusion}])
                 instructions = run.call_args.kwargs["env"]["PR_REVIEWER__EXTRA_INSTRUCTIONS"]
                 self.assertEqual(raised(prior_notes(instructions)), raised(expected))
 
@@ -1537,6 +1543,22 @@ class PRReviewStackTests(unittest.TestCase):
                                "app": {"slug": runner.CONFIG["github_app"]["name"]},
                                "status": "in_progress", "conclusion": None,
                                "external_id": f"settled:{first['id']}", "output": {"title": None}}]
+        self.git(["commit", "--amend", "-m", "equivalent head"])
+        self.publish()
+        self.review(previous=old_head)
+        self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
+        self.assertEqual(self.checks[-1][2]["details_url"], first["html_url"])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_failed_settlement_does_not_pass_an_unchanged_push(self):
+        self.review()
+        first = self.comments[0]
+        old_head = self.git(["rev-parse", "pr2"])
+        self.review_checks = [{"id": 89, "name": runner.REVIEW_CHECK, "head_sha": old_head,
+                               "app": {"slug": runner.CONFIG["github_app"]["name"]},
+                               "status": "completed", "conclusion": "failure",
+                               "external_id": f"settled:{first['id']}",
+                               "output": {"title": "review fixes pending or unresolved"}}]
         self.git(["commit", "--amend", "-m", "equivalent head"])
         self.publish()
         self.review(previous=old_head)

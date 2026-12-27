@@ -1679,6 +1679,11 @@ def reconcile_held_checks(repo: str, number: int, pr: dict[str, Any], state: str
     if not held or review_fixes_pending(repo, number, exclude_receipt=exclude_receipt, pr=pr):
         return
     for key, record in held:
+        # Old held records don't identify settlements. Read the durable check before restoring one.
+        check = github(f"repos/{repo}/check-runs/{record['check']}")
+        if (check.get("external_id") or "").startswith("settled:"):
+            CLAIMS.pop(key, None)
+            continue
         payload = record["payload"]
         if state != "fixed" and record["head"] == fix_head:
             payload = {"status": "completed", "conclusion": "failure",
@@ -1814,7 +1819,9 @@ def finish_review_check(repo: str, check: int | None, key: str, conclusion: str,
         if pending:
             conclusion, title = "failure", "review fixes pending or unresolved"
             metadata = CLAIMS.get(f"review-check:{repo}:{check}", None)
-            if isinstance(metadata, dict):
+            if (external_id or "").startswith("settled:"):
+                CLAIMS.pop(held_key, None)
+            elif isinstance(metadata, dict):
                 CLAIMS.put(held_key, {**metadata, "check": check, "payload": desired})
         else:
             CLAIMS.pop(held_key, None)
@@ -1869,7 +1876,8 @@ def settled_review(repo: str, state: dict[str, Any], *, exclude_check: int | Non
         log("settlement_uncertain", repo=repo, head=state["head"], reason=type(error).__name__,
             status_code=error.code if isinstance(error, urllib.error.HTTPError) else None)
         return None
-    if check and check.get("external_id") == f"settled:{state['comment']}" and check.get("status") == "completed":
+    if (check and check.get("external_id") == f"settled:{state['comment']}"
+            and check.get("status") == "completed" and check.get("conclusion") == "success"):
         return check
     return False
 
