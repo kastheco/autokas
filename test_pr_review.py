@@ -537,6 +537,7 @@ class PRReviewRunTests(unittest.TestCase):
         comments = {1: [{"id": 777, "body": runner.pr_agent_marker(previous, 2, findings),
                          "user": runner.CONFIG["pr_agent"]}]}
         check = {"id": 88, "name": runner.REVIEW_CHECK, "head_sha": previous,
+                 "status": "completed",
                  "app": {"slug": runner.CONFIG["github_app"]["name"]}, "external_id": "settled:777"}
         for external_id, expected in (("settled:777", []), ("settled:778", findings), ("review", findings)):
             with self.subTest(external_id=external_id):
@@ -710,13 +711,18 @@ class PRReviewRunTests(unittest.TestCase):
                 self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], 1)
                 self.assertIn("fix round 1", self.dispatched[0]["prompt"])
 
-    def test_legacy_review_rounds_remain_readable(self):
+    def test_legacy_review_rounds_keep_their_consumed_budget(self):
         findings = runner.pr_agent_findings({"review": {"key_issues_to_review": ISSUES}})
-        state = {"head": HEAD, "round": 2, "findings": findings}
-        comments = [{"body": "<!-- autokas:pr-agent " + json.dumps(state) + " -->",
-                     "user": runner.CONFIG["pr_agent"]}]
-        with patch.object(runner, "github", return_value=comments):
-            self.assertEqual(runner.pr_agent_round(REPO, 42), 3)
+        for old_findings in ([], findings):
+            comments = {1: [{"body": "<!-- autokas:pr-agent " + json.dumps(
+                {"head": HEAD, "round": round_, "findings": old_findings}) + " -->",
+                "user": runner.CONFIG["pr_agent"]} for round_ in range(1, 4)]}
+            for settings in ({"fix_severity": "P0"}, {"fix_severity": None}, {"max_fix_rounds": 1}, {}):
+                with self.subTest(findings=old_findings, settings=settings), patch.dict(
+                        runner.CONFIG["pr_review"], {"max_fix_rounds": 3, **settings}):
+                    self.run_review(self.command_job(), comments=comments)
+                    self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], 4)
+                    self.assertEqual(self.dispatched, [])
 
     def test_queued_push_superseded_by_a_new_head_cancels_its_check(self):
         self.run_review({**self.push_job(), "head": "d" * 40})
@@ -736,6 +742,7 @@ class PRReviewRunTests(unittest.TestCase):
         findings = runner.pr_agent_findings({"review": {"key_issues_to_review": ISSUES}})
         job = runner.next_review_job(REPO, 42, runner.pr_agent_marker(previous, 1, findings), HEAD, 777)
         check = {"id": 87, "name": runner.REVIEW_CHECK, "head_sha": previous,
+                 "status": "completed",
                  "app": {"slug": runner.CONFIG["github_app"]["name"]}}
         for external_id, expected in (("settled:777", []), ("settled:778", findings), ("review", findings)):
             with self.subTest(external_id=external_id):
@@ -1522,6 +1529,21 @@ class PRReviewStackTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.comments), 1)
 
+    def test_incomplete_settlement_does_not_pass_an_unchanged_push(self):
+        self.review()
+        first = self.comments[0]
+        old_head = self.git(["rev-parse", "pr2"])
+        self.review_checks = [{"id": 89, "name": runner.REVIEW_CHECK, "head_sha": old_head,
+                               "app": {"slug": runner.CONFIG["github_app"]["name"]},
+                               "status": "in_progress", "conclusion": None,
+                               "external_id": f"settled:{first['id']}", "output": {"title": None}}]
+        self.git(["commit", "--amend", "-m", "equivalent head"])
+        self.publish()
+        self.review(previous=old_head)
+        self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
+        self.assertEqual(self.checks[-1][2]["details_url"], first["html_url"])
+        self.assertEqual(len(self.calls), 1)
+
     def test_settled_unchanged_patch_passes_until_a_real_review(self):
         self.review()
         first = self.comments[0]
@@ -1529,6 +1551,7 @@ class PRReviewStackTests(unittest.TestCase):
         title = "adjudicated false positive by @kas · 1 P1, fix threshold P2"
         self.review_checks = [{"id": 89, "name": runner.REVIEW_CHECK, "head_sha": state["head"],
                                "app": {"slug": runner.CONFIG["github_app"]["name"]},
+                               "status": "completed", "conclusion": "success",
                                "external_id": f"settled:{first['id']}", "output": {"title": title}}]
         old_head = self.git(["rev-parse", "pr2"])
         self.git(["checkout", "main"])
@@ -1557,6 +1580,7 @@ class PRReviewStackTests(unittest.TestCase):
         title = "adjudicated false positive by @kas · 1 P1, fix threshold P2"
         settlement = {"id": 89, "name": runner.REVIEW_CHECK, "head_sha": original,
                       "app": {"slug": runner.CONFIG["github_app"]["name"]},
+                      "status": "completed", "conclusion": "success",
                       "external_id": f"settled:{first['id']}", "output": {"title": title}}
         self.review_checks = [settlement]
         self.git(["commit", "--amend", "-m", "equivalent head"])
@@ -1598,6 +1622,7 @@ class PRReviewStackTests(unittest.TestCase):
         title = "adjudicated false positive by @kas · 1 P1, fix threshold P2"
         settlement = {"id": 89, "name": runner.REVIEW_CHECK, "head_sha": original,
                       "app": {"slug": runner.CONFIG["github_app"]["name"]},
+                      "status": "completed", "conclusion": "success",
                       "external_id": f"settled:{first['id']}", "output": {"title": title}}
         self.review_checks = [settlement]
         self.git(["commit", "--amend", "-m", "equivalent head"])
@@ -3867,6 +3892,18 @@ class ReviewSettlementTests(unittest.TestCase):
         self.pending = False
         self.assertEqual(settle(), [held, ("success", "settled:777")])
         self.assertEqual(settle(), [held, ("success", "settled:777")])  # nothing left to settle.
+
+    def test_incomplete_settlement_can_be_retried(self):
+        self.checks.append({**self.check, "id": 89, "status": "in_progress", "conclusion": None,
+                            "external_id": "settled:777", "details_url": None})
+        state = {"head": HEAD, "comment": 777}
+        with patch.object(runner, "github", side_effect=self.github):
+            self.assertIs(runner.settled_review(REPO, state), False)
+        self.deliver()
+        self.assertEqual((self.checks[-1]["id"], self.checks[-1]["status"], self.checks[-1]["conclusion"]),
+                         (90, "completed", "success"))
+        with patch.object(runner, "github", side_effect=self.github):
+            self.assertEqual(runner.settled_review(REPO, state)["id"], 90)
 
     def test_pending_fix_checks_do_not_hide_the_originating_review(self):
         self.checks.append({**self.check, "id": 501, "status": "in_progress", "conclusion": None,

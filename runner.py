@@ -1009,11 +1009,10 @@ def pr_agent_history(repo: str, number: int) -> tuple[int, dict[str, dict[str, A
                 reviews[head] = latest
             round_ = state.get("round")
             if not state.get("restack") and type(round_) is int:
-                # a round is used up only by a review that gave a fixer work, not by a clean one or one past the limit.
+                # new reviews count only recorded handoffs; legacy reviews always advanced the budget.
                 offered = state.get("fix_offered")
-                # legacy reviews lack a recorded handoff decision.
                 if type(offered) is not bool:
-                    offered = bool(pr_agent_prompt(comment["body"]))
+                    offered = True
                 next_round = max(next_round, round_ + offered)
         if len(batch) < 100:
             return next_round, reviews, latest
@@ -1870,7 +1869,9 @@ def settled_review(repo: str, state: dict[str, Any], *, exclude_check: int | Non
         log("settlement_uncertain", repo=repo, head=state["head"], reason=type(error).__name__,
             status_code=error.code if isinstance(error, urllib.error.HTTPError) else None)
         return None
-    return check if check and check.get("external_id") == f"settled:{state['comment']}" else False
+    if check and check.get("external_id") == f"settled:{state['comment']}" and check.get("status") == "completed":
+        return check
+    return False
 
 
 def settle_review(job: dict[str, Any]) -> None:
