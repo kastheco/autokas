@@ -860,12 +860,18 @@ def pr_agent_findings(review: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def pr_agent_marker(head: str, round_: int, findings: list[dict[str, Any]], restack: bool = False,
-                    patch: str = "", closed: list[list[Any]] | None = None) -> str:
-    """Record the reviewed head, round and findings; restack reviews do not advance the budget. `closed` lists where the
-    prior findings this review closed were first raised."""
+                    patch: str = "", closed: list[list[Any]] | None = None, fix_offered: bool | None = None) -> str:
+    """Record the review and its automatic handoff decision using the publication-time settings.
+    Restack reviews do not advance the budget. `closed` lists where closed prior findings were first raised."""
     state = {"head": head, "round": round_, "findings": findings}
     if restack:
         state["restack"] = True
+    if fix_offered is None:
+        fix_offered = False
+        if CONFIG["pr_review"].get("fix_severity") in SEVERITIES:
+            fix_round, selected = fix_findings(state)
+            fix_offered = bool(selected) and fix_round <= CONFIG["pr_review"]["max_fix_rounds"]
+    state["fix_offered"] = fix_offered
     if patch:
         state["patch"] = patch
     if closed:
@@ -917,7 +923,8 @@ def depth_note(round_: int, comment_id: int, limited: bool = True) -> str:
 
 
 def pr_agent_comment(review: dict[str, Any], repo: str, head: str, round_: int, findings: list[dict[str, Any]],
-                     restack: bool = False, note: str = "", patch: str = "", closed: list[list[Any]] | None = None) -> str:
+                     restack: bool = False, note: str = "", patch: str = "", closed: list[list[Any]] | None = None,
+                     fix_offered: bool | None = None) -> str:
     """Render PR-Agent's structured review and its state into one comment, measured in UTF-8 bytes.
     The glance lines and `note` stay whole; only the details fold is trimmed. The state marker trims
     content, then headers, while preserving every finding's severity and location.
@@ -949,13 +956,13 @@ def pr_agent_comment(review: dict[str, Any], repo: str, head: str, round_: int, 
     sub = f"\n\n<sub>{notes}</sub>\n\n"
     marker_limit = min(GITHUB_COMMENT_LIMIT // 2,
                        GITHUB_COMMENT_LIMIT - len(sub.encode()) - len(REVIEW_TRIMMED.encode()))
-    marker = pr_agent_marker(head, round_, findings, restack, patch, closed)
+    marker = pr_agent_marker(head, round_, findings, restack, patch, closed, fix_offered)
     for field in ("content", "header"):
         cap = max((len(finding[field].encode()) for finding in findings), default=0)
         while len(marker.encode()) > marker_limit and cap:
             cap //= 2
             findings = [{**finding, field: utf8_cut(finding[field], cap)} for finding in findings]
-            marker = pr_agent_marker(head, round_, findings, restack, patch, closed)
+            marker = pr_agent_marker(head, round_, findings, restack, patch, closed, fix_offered)
     footer = sub + marker
     room = GITHUB_COMMENT_LIMIT - len(prefix.encode()) - len(footer.encode()) - wrapper_size
     if room < len(REVIEW_TRIMMED.encode()):
@@ -1003,7 +1010,11 @@ def pr_agent_history(repo: str, number: int) -> tuple[int, dict[str, dict[str, A
             round_ = state.get("round")
             if not state.get("restack") and type(round_) is int:
                 # a round is used up only by a review that gave a fixer work, not by a clean one or one past the limit.
-                next_round = max(next_round, round_ + bool(pr_agent_prompt(comment["body"])))
+                offered = state.get("fix_offered")
+                # legacy reviews lack a recorded handoff decision.
+                if type(offered) is not bool:
+                    offered = bool(pr_agent_prompt(comment["body"]))
+                next_round = max(next_round, round_ + offered)
         if len(batch) < 100:
             return next_round, reviews, latest
     raise RuntimeError("PR-Agent review history exceeds the review pagination limit")
@@ -3664,7 +3675,8 @@ def pr_review(job: dict[str, Any]) -> None:
             return
         comment = github_request("POST", f"repos/{repo}/pulls/{number}/reviews", {
             "commit_id": head, "event": "COMMENT",
-            "body": pr_agent_comment(rendered, repo, head, round_, findings, restack=restack, patch=patch, closed=closed)})
+            "body": pr_agent_comment(rendered, repo, head, round_, findings, restack=restack, patch=patch, closed=closed,
+                                     fix_offered=False if job.get("review_only") else None)})
     except Exception as error:
         if not review_started:
             log("pr_review_failed", repo=repo, pr=number, key=job["key"], head=head,
@@ -3690,7 +3702,8 @@ def pr_review(job: dict[str, Any]) -> None:
         note = depth_note(round_, comment["id"], limited=round_ + restack > CONFIG["pr_review"]["max_fix_rounds"])
         try:
             comment = {**comment, **github_request("PUT", f"repos/{repo}/pulls/{number}/reviews/{comment['id']}", {
-                "body": pr_agent_comment(rendered, repo, head, round_, findings, restack=restack, note=note, patch=patch, closed=closed)})}
+                "body": pr_agent_comment(rendered, repo, head, round_, findings, restack=restack, note=note, patch=patch,
+                                         closed=closed, fix_offered=False)})}
         except Exception as error:
             log("fix_limit_note_uncertain", key=job["key"], reason=type(error).__name__,
                 status_code=error.code if isinstance(error, urllib.error.HTTPError) else None)

@@ -676,6 +676,48 @@ class PRReviewRunTests(unittest.TestCase):
                 with patch.object(runner, "github", return_value=comments):
                     self.assertEqual(runner.pr_agent_round(REPO, 42), expected)
 
+    def test_consumed_rounds_survive_configuration_changes(self):
+        issue = {**ISSUES[0], "issue_header": "[P2] Budget finding"}
+        comments = {1: []}
+        with patch.dict(runner.CONFIG["pr_review"], fix_severity="P2", max_fix_rounds=3):
+            for round_ in range(1, 4):
+                self.run_review({**self.auto_job(), "round": round_}, issues=[issue], comments=comments)
+                self.assertEqual(len(self.dispatched), 1)
+                comments[1].append({"body": self.posts[0][2]["body"], "user": runner.CONFIG["pr_agent"]})
+        for settings in ({"fix_severity": "P1"}, {"fix_severity": None}, {"max_fix_rounds": 1}):
+            with self.subTest(settings=settings), patch.dict(runner.CONFIG["pr_review"], {"max_fix_rounds": 3, **settings}):
+                self.run_review(self.command_job(), comments=comments)
+                self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], 4)
+                self.assertEqual(self.dispatched, [])
+
+    def test_review_only_does_not_consume_a_round_after_configuration_changes(self):
+        with patch.dict(runner.CONFIG["pr_review"], fix_severity="P2"):
+            self.run_review({**self.auto_job(), "review_only": True})
+        comments = {1: [{"body": self.posts[0][2]["body"], "user": runner.CONFIG["pr_agent"]}]}
+        with patch.dict(runner.CONFIG["pr_review"], fix_severity="P1"):
+            self.run_review(self.command_job(), comments=comments)
+        self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], 1)
+        self.assertIn("fix round 1", self.dispatched[0]["prompt"])
+
+    def test_ineligible_reviews_do_not_gain_consumed_rounds_when_settings_change(self):
+        for settings in ({"fix_severity": None}, {"fix_severity": "P0"}, {"max_fix_rounds": 0}):
+            with self.subTest(settings=settings):
+                with patch.dict(runner.CONFIG["pr_review"], settings):
+                    self.run_review(self.auto_job())
+                    self.assertEqual(self.dispatched, [])
+                comments = {1: [{"body": self.posts[0][2]["body"], "user": runner.CONFIG["pr_agent"]}]}
+                self.run_review(self.command_job(), comments=comments)
+                self.assertEqual(runner.pr_agent_review_state(self.posts[0][2]["body"])["round"], 1)
+                self.assertIn("fix round 1", self.dispatched[0]["prompt"])
+
+    def test_legacy_review_rounds_remain_readable(self):
+        findings = runner.pr_agent_findings({"review": {"key_issues_to_review": ISSUES}})
+        state = {"head": HEAD, "round": 2, "findings": findings}
+        comments = [{"body": "<!-- autokas:pr-agent " + json.dumps(state) + " -->",
+                     "user": runner.CONFIG["pr_agent"]}]
+        with patch.object(runner, "github", return_value=comments):
+            self.assertEqual(runner.pr_agent_round(REPO, 42), 3)
+
     def test_queued_push_superseded_by_a_new_head_cancels_its_check(self):
         self.run_review({**self.push_job(), "head": "d" * 40})
         self.run.assert_not_called()
