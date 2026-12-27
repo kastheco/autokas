@@ -3,13 +3,22 @@ import { defineRailway, github, image, preserve, project, service, volume } from
 
 export const dashboardImage = 'wiziscool/oh-my-cpa:v0.2.9'
 
-// Embed the YAML in the image's startup command, expanding only its API-key placeholder.
+// Embed the YAML in the image's startup command, expanding only its API-key placeholders.
 const proxyYaml = readFileSync(new URL('./proxy.yaml', import.meta.url), 'utf8')
 const shellYaml = proxyYaml
   .replace(/[\\$`"]/g, '\\$&')
-  .replaceAll('\\${CLI_PROXY_API_KEY}', '${CLI_PROXY_API_KEY}')
+  .replace(/\\\$\{(CLI_PROXY_API_KEY|WARP_PROXY_API_KEY)\}/g, '${escaped_$1}')
 const proxyScript = `umask 077
+set -o pipefail
 : "\${CLI_PROXY_API_KEY:?CLI_PROXY_API_KEY is required}"
+: "\${WARP_PROXY_API_KEY:?WARP_PROXY_API_KEY is required}"
+encode_key() {
+  printf '%s' "$1" | iconv -f UTF-8 -t UTF-32BE | od -An -v -tx1 | tr -d ' \\n' | sed 's/......../\\\\U&/g'
+}
+escaped_CLI_PROXY_API_KEY=$(encode_key "$CLI_PROXY_API_KEY")
+escaped_WARP_PROXY_API_KEY=$(encode_key "$WARP_PROXY_API_KEY")
+: "\${escaped_CLI_PROXY_API_KEY:?encoded CLI API key is empty}"
+: "\${escaped_WARP_PROXY_API_KEY:?encoded Warp API key is empty}"
 mkdir -p /data/auths
 chmod 700 /data/auths
 printf '%s' "${shellYaml}" > /CLIProxyAPI/config.yaml
@@ -39,6 +48,7 @@ export default defineRailway((ctx) => {
     env: {
       PORT: '8317',
       CLI_PROXY_API_KEY: preserve(),
+      WARP_PROXY_API_KEY: preserve(),
       MANAGEMENT_PASSWORD: preserve(),
     },
     volumeMounts: { '/data/auths': auth },

@@ -3,6 +3,7 @@ port: 8318
 auth-dir: /data/auths
 api-keys:
   - "${CLI_PROXY_API_KEY}"
+  - "${WARP_PROXY_API_KEY}" # Warp's kas-proxy endpoint, separate so it can be revoked alone
 remote-management:
   allow-remote: false
   secret-key: ""
