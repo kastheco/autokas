@@ -425,6 +425,39 @@ class FixLifecycleTests(unittest.TestCase):
                         self.assertEqual(self.api.checks[check]["details_url"],
                                          REVIEW["html_url"] if state == "blocked" else url)
 
+    def test_clean_review_keeps_each_held_fix_jobs_rejection_evidence(self):
+        for result in ("rejected", "blocked", "withdrawn"):
+            with self.subTest(result=result):
+                self.store.values.clear()
+                self.api = GateGitHub()
+                with patch.object(runner.urllib.request, "urlopen", self.api):
+                    self.deliver()
+                    first = self.jobs[-1]
+                    head = self.api.pr["head"]["sha"]
+                    self.api.reviews = [{**copy.deepcopy(REVIEW),
+                                         "user": {**runner.CONFIG["pr_agent"], "type": "Bot"},
+                                         "body": runner.pr_agent_marker(head, 1, [])}]
+                    second = {**copy.deepcopy(first), "key": "newer-other"}
+                    second.pop("fix_receipt", None)
+                    runner.queue_fix_work(second, self.api.pr)
+                    first_check = self.store.get(first["fix_receipt"])["check"]
+                    second_check = self.store.get(second["fix_receipt"])["check"]
+                    second_url = self.outcome(second)
+                    self.finalize(second, "rejected")
+                    self.assertEqual(self.api.checks[second_check]["conclusion"], "failure")
+                    if result == "withdrawn":
+                        self.api.outcomes.clear()
+                    first_url = self.outcome(first)
+                    self.finalize(first, "blocked" if result == "blocked" else "rejected")
+                    self.assertFalse(runner.pending_fix_jobs(REPO, 42))
+                    self.assertEqual(self.api.checks[first_check]["conclusion"],
+                                     "failure" if result == "blocked" else "success")
+                    self.assertEqual(self.api.checks[second_check]["conclusion"],
+                                     "success" if result == "rejected" else "failure")
+                    if result == "rejected":
+                        self.assertEqual(self.api.checks[first_check]["details_url"], first_url)
+                        self.assertEqual(self.api.checks[second_check]["details_url"], second_url)
+
     def test_held_fix_rejection_uses_the_latest_verdict_before_restoring(self):
         job = self.autokas_review(("P2", "Skipped reel"))
         other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit"}

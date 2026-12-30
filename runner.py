@@ -1688,6 +1688,7 @@ def reconcile_held_checks(repo: str, number: int, pr: dict[str, Any], state: str
         if record.get("rejection_review"):
             finish_rejection_check({"repo": repo, "pr": number, "key": key, "check": record["check"],
                                     "review": record["rejection_review"], "recover": False,
+                                    "rejection_fix": record.get("rejection_fix"),
                                     "title": "review findings not all rejected", "exclude_receipt": exclude_receipt})
             continue
         payload = record["payload"]
@@ -1751,7 +1752,7 @@ def finish_fix_work(job: dict[str, Any], state: str) -> None:
     withdrawn: dict[str, Any] = {}
     if rejection:
         withdrawn = {"title": f"all findings rejected · {review_conclusion(review['findings'])[1]}", "details_url": links[0],
-                     "rejection_review": review,
+                     "rejection_review": review, "rejection_fix": {"job": dict(job), "head": record["head"]},
                      "summary": "\n\n".join(filter(None, (
                          f"every open finding of the [review]({review['html_url']}) on this diff was rejected: "
                          + ", ".join(f"[outcome]({link})" for link in links), record.get("reason"))))}
@@ -1831,7 +1832,8 @@ def finish_review_check(repo: str, check: int | None, key: str, conclusion: str,
                         *, external_id: str | None = None, number: int | None = None,
                         exclude_receipt: str | None = None, strict: bool = False,
                         pr: dict[str, Any] | None = None, recover: bool = True,
-                        summary: str | None = None, rejection_review: dict[str, Any] | None = None) -> None:
+                        summary: str | None = None, rejection_review: dict[str, Any] | None = None,
+                        rejection_fix: dict[str, Any] | None = None) -> None:
     if check is None:
         return
     desired = {"status": "completed", "conclusion": conclusion,
@@ -1852,7 +1854,7 @@ def finish_review_check(repo: str, check: int | None, key: str, conclusion: str,
                 CLAIMS.pop(held_key, None)
             elif isinstance(metadata, dict):
                 CLAIMS.put(held_key, {**metadata, "check": check, "payload": desired,
-                                      "rejection_review": rejection_review})
+                                      "rejection_review": rejection_review, "rejection_fix": rejection_fix})
         else:
             CLAIMS.pop(held_key, None)
     elif number is not None:
@@ -2188,14 +2190,20 @@ def finish_rejection_check(job: dict[str, Any]) -> None:
         recover_fix_work(repo, number)
     rejection = None
     try:
-        rejection = review_rejection(repo, number, review)
+        origin = job.get("rejection_fix")
+        if origin:
+            evidence = fix_rejection(origin["job"], origin)
+            # A failing review's verdict is the last link; a clean review needs only the job's outcome.
+            rejection = evidence[0][-1] if evidence else None
+        else:
+            rejection = review_rejection(repo, number, review)
     except Exception as error:
         log("fix_outcomes_uncertain", repo=repo, pr=number, reason=type(error).__name__)
     title = (f"diff unchanged since {review['head'][:7]}, all findings rejected · "
              + review_conclusion(review["findings"])[1]) if rejection else job["title"]
     finish_review_check(repo, job["check"], job["key"], "success" if rejection else "failure", title,
                         details_url=rejection or review.get("html_url"), number=number,
-                        recover=False, strict=True, rejection_review=review,
+                        recover=False, strict=True, rejection_review=review, rejection_fix=job.get("rejection_fix"),
                         exclude_receipt=job.get("exclude_receipt"))
 
 
@@ -2205,7 +2213,9 @@ def fix_rejection(job: dict[str, Any], record: dict[str, Any]) -> tuple[list[str
     a failed GitHub read raises, so finalization is retried."""
     repo, number = job["repo"], job["pr"]
     outcome, _ = delivered_outcome(job, fix_outcome_marker(job))
-    if record.get("other_blocked") or outcome is None or not only_rejections(outcome["body"]):
+    head_outcome = CLAIMS.get(f"fix-outcome:{repo}:{number}:{record['head']}", None)
+    if (record.get("other_blocked") or isinstance(head_outcome, dict) and head_outcome.get("other_blocked")
+            or outcome is None or not only_rejections(outcome["body"])):
         return None
     latest = pr_agent_history(repo, number)[2]
     if not latest or latest["head"] != record["head"]:
