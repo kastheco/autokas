@@ -1343,6 +1343,7 @@ class PRReviewStackTests(unittest.TestCase):
             ("github", {"side_effect": self.github}),
             ("CLAIMS", {}),
             ("review_fixes_pending", {"return_value": False}),
+            ("recover_fix_work", {}),
             ("github_request", {"side_effect": self.request}),
             ("dispatch", {"side_effect": self.dispatched.append}),
             ("log", {"side_effect": lambda event, **fields: self.logs.append((event, fields))}),
@@ -1356,6 +1357,9 @@ class PRReviewStackTests(unittest.TestCase):
         process = patch.object(runner.subprocess, "run", side_effect=self.run_process)
         process.start()
         self.addCleanup(process.stop)
+        worker = patch.object(runner.worker, "remote", side_effect=runner.worker.local)
+        worker.start()
+        self.addCleanup(worker.stop)
 
     def git(self, args, cwd=None):
         return self.smoke.git(args, cwd=cwd).stdout.strip()
@@ -1624,7 +1628,7 @@ class PRReviewStackTests(unittest.TestCase):
             with self.subTest(blocked_head=blocked_head):
                 record = {"head": blocked_head, "other_blocked": True}
                 runner.CLAIMS.get.side_effect = lambda key, default=None: (
-                    record if key == f"fix-outcome:{REPO}:42" else default)
+                    record if key == f"fix-outcome:{REPO}:42:{blocked_head}" else default)
                 old_head = self.git(["rev-parse", "pr2"])
                 self.git(["commit", "--amend", "-m", f"equivalent head, {blocked_head}"])
                 self.publish()

@@ -1685,6 +1685,11 @@ def reconcile_held_checks(repo: str, number: int, pr: dict[str, Any], state: str
         if (check.get("external_id") or "").startswith("settled:"):
             CLAIMS.pop(key, None)
             continue
+        if record.get("rejection_review"):
+            finish_rejection_check({"repo": repo, "pr": number, "key": key, "check": record["check"],
+                                    "review": record["rejection_review"], "recover": False,
+                                    "title": "review findings not all rejected", "exclude_receipt": exclude_receipt})
+            continue
         payload = record["payload"]
         if not passed and record["head"] == fix_head:
             payload = {"status": "completed", "conclusion": "failure",
@@ -1715,12 +1720,14 @@ def finish_fix_work(job: dict[str, Any], state: str) -> None:
         return
     state = record.setdefault("state", state)
     record.pop("launch", None)  # An observed outcome settles any uncertain launch.
-    previous = CLAIMS.get(f"fix-outcome:{repo}:{number}", None)
+    outcome_key = f"fix-outcome:{repo}:{number}:{record['head']}"
+    previous = CLAIMS.get(outcome_key, None)
     # autokas's own findings are judged by their latest outcome comment. another reviewer's only leave this trace.
     if (state == "blocked" and job.get("reviewer") != "pr_agent"
             or isinstance(previous, dict) and previous.get("head") == record["head"] and previous.get("other_blocked")):
         record["other_blocked"] = True
     CLAIMS.put(finalizing, record)
+    CLAIMS.put(outcome_key, record)
     retain_fix_reconciliation(repo, number)
     CLAIMS.pop(receipt, None)
     pr = github(f"repos/{repo}/pulls/{number}")
@@ -1823,7 +1830,7 @@ def finish_review_check(repo: str, check: int | None, key: str, conclusion: str,
                         *, external_id: str | None = None, number: int | None = None,
                         exclude_receipt: str | None = None, strict: bool = False,
                         pr: dict[str, Any] | None = None, recover: bool = True,
-                        summary: str | None = None) -> None:
+                        summary: str | None = None, rejection_review: dict[str, Any] | None = None) -> None:
     if check is None:
         return
     desired = {"status": "completed", "conclusion": conclusion,
@@ -1843,7 +1850,8 @@ def finish_review_check(repo: str, check: int | None, key: str, conclusion: str,
             if (external_id or "").startswith("settled:"):
                 CLAIMS.pop(held_key, None)
             elif isinstance(metadata, dict):
-                CLAIMS.put(held_key, {**metadata, "check": check, "payload": desired})
+                CLAIMS.put(held_key, {**metadata, "check": check, "payload": desired,
+                                      "rejection_review": rejection_review})
         else:
             CLAIMS.pop(held_key, None)
     elif number is not None:
@@ -2135,19 +2143,20 @@ def delivered_outcome(job: dict[str, Any], marker: str) -> tuple[dict[str, Any] 
 
 
 def only_rejections(body: str) -> bool:
-    """Whether an outcome comment rejects its findings and reports nothing else. bullets can start with a severity icon."""
+    """Whether the heading rejects all findings and every visible bullet starts with 🚫."""
     shown = body.partition("<details>")[0]
-    icons = "|".join(OUTCOME_HEADINGS)
-    statuses = re.findall(icons, shown.partition("\n")[0]) + re.findall(rf"^- ({icons})", shown, re.MULTILINE)
-    return shown.startswith("### 🚫 ") and set(statuses) == {"🚫"}
+    statuses = re.findall("|".join(OUTCOME_HEADINGS), shown.partition("\n")[0])
+    bullets = re.findall(r"^- (.*)", shown, re.MULTILINE)
+    return (shown.startswith("### 🚫 ") and set(statuses) == {"🚫"}
+            and all(bullet.startswith("🚫 ") for bullet in bullets))
 
 
 def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | None:
     """Link the outcome that rejected every finding failing this review's check, or None while any can still be open."""
-    record = CLAIMS.get(f"fix-outcome:{repo}:{number}", None)
-    if isinstance(record, dict) and record.get("head") == review["head"] and record.get("other_blocked"):
+    record = CLAIMS.get(f"fix-outcome:{repo}:{number}:{review['head']}", None)
+    if isinstance(record, dict) and record.get("other_blocked"):
         return None
-    bullet = re.compile(rf"^- .*#pullrequestreview-{review['comment']}\)", re.MULTILINE)
+    bullet = re.compile(rf"^- (.*#pullrequestreview-{review['comment']}\).*)$", re.MULTILINE)
     account = github(f"users/{CONFIG['git_author']['name']}")
     newest, rejected = None, 0
     for page in range(1, 1000):
@@ -2157,10 +2166,11 @@ def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | No
             if (user.get("id") != account["id"] or user.get("login") != account["login"]
                     or "<!-- omp-runner:outcome:" not in body):
                 continue
-            bullets = len(bullet.findall(body.partition("<details>")[0]))
+            bullets = bullet.findall(body.partition("<details>")[0])
             if bullets:
                 # comments come oldest first, so a later outcome replaces an earlier one.
-                newest, rejected = comment, bullets if only_rejections(body) else 0
+                newest = comment
+                rejected = len(bullets) if only_rejections(body) and all(line.startswith("🚫 ") for line in bullets) else 0
         if len(comments) < 100:
             break
     else:
@@ -2168,6 +2178,24 @@ def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | No
     # the policy asks for one bullet per finding. fewer means a finding has no verdict, or never reached the fixer.
     failing = fix_findings(review, bypass_depth=True)[1]
     return newest["html_url"] if newest and rejected >= len(failing) else None
+
+
+def finish_rejection_check(job: dict[str, Any]) -> None:
+    """Recover, judge rejection reuse and write its check in the serialized worker."""
+    repo, number, review = job["repo"], job["pr"], job["review"]
+    if job["recover"]:
+        recover_fix_work(repo, number)
+    rejection = None
+    try:
+        rejection = review_rejection(repo, number, review)
+    except Exception as error:
+        log("fix_outcomes_uncertain", repo=repo, pr=number, reason=type(error).__name__)
+    title = (f"diff unchanged since {review['head'][:7]}, all findings rejected · "
+             + review_conclusion(review["findings"])[1]) if rejection else job["title"]
+    finish_review_check(repo, job["check"], job["key"], "success" if rejection else "failure", title,
+                        details_url=rejection or review.get("html_url"), number=number,
+                        recover=False, strict=True, rejection_review=review,
+                        exclude_receipt=job.get("exclude_receipt"))
 
 
 def fix_rejection(job: dict[str, Any], record: dict[str, Any]) -> tuple[list[str], dict[str, Any]] | None:
@@ -3618,25 +3646,27 @@ def pr_review(job: dict[str, Any]) -> None:
                 conclusion, counts = review_conclusion(latest["findings"])
                 title = f"diff unchanged since {latest['head'][:7]}, review skipped · {counts}"
                 details_url = latest.get("html_url")
+                rejection_gate = settlement is False and conclusion == "failure"
                 if settlement:
                     conclusion, title = "success", settlement["output"]["title"]
                 elif settlement is None:
                     conclusion = "failure"
                     title = f"settlement status unknown, prior failure retained · {counts}"
-                elif conclusion == "failure":
+                if rejection_gate:
                     try:
-                        rejection = review_rejection(repo, number, latest)
+                        worker.remote({"repo": repo, "pr": number, "key": job["key"],
+                                       "mode": "review_rejection_check", "check": check, "review": latest,
+                                       "title": title, "recover": not job.get("review_only")})
                     except Exception as error:
-                        rejection = None
                         log("fix_outcomes_uncertain", repo=repo, pr=number, reason=type(error).__name__)
-                    if rejection:
-                        conclusion, details_url = "success", rejection
-                        title = f"diff unchanged since {latest['head'][:7]}, all findings rejected · {counts}"
-                finish_review_check(repo, check, job["key"], conclusion, title,
-                                    details_url=details_url,
-                                    external_id=(settlement["external_id"] if settlement else
-                                                 f"settlement-unknown:{latest['comment']}" if settlement is None else None),
-                                    number=number, recover=not job.get("review_only"))
+                        finish_review_check(repo, check, job["key"], "failure", title,
+                                            details_url=details_url, number=number, recover=False)
+                else:
+                    finish_review_check(repo, check, job["key"], conclusion, title,
+                                        details_url=details_url,
+                                        external_id=(settlement["external_id"] if settlement else
+                                                     f"settlement-unknown:{latest['comment']}" if settlement is None else None),
+                                        number=number, recover=not job.get("review_only"))
                 log("pr_review_skipped", repo=repo, pr=number, key=job["key"], head=head,
                     reviewed_head=latest["head"], round=latest.get("round"))
                 return
@@ -3876,6 +3906,9 @@ def worker(job: dict[str, Any]) -> None:
             linear_intake.authorize_worker(job)
             linear_intake.set_state(job, "error", reason="Repository is not allowed")
             linear_intake.activity(job, "error", "Repository is not allowed")
+        return
+    if job.get("mode") == "review_rejection_check":
+        finish_rejection_check(job)
         return
     if job.get("mode") == "fix_recover":
         recover_expired_fix_work(job["repo"], job["pr"])

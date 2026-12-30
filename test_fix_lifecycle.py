@@ -282,23 +282,16 @@ class FixLifecycleTests(unittest.TestCase):
         return check
 
     def test_rejecting_every_open_finding_passes_the_check_and_links_the_rejection(self):
-        # the first bullet starts with the severity icon, like the outcome on wallet-pass-server#1307.
-        for name, findings, bullets in (
-                ("severity icon", [("P2", "Skipped reel")], [("🟨", "P2 skipped reel")]),
-                ("every severity", [("P0", "Lost row"), ("P1", "Wrong key"), ("P2", "Slow path"), ("P3", "Naming")],
-                 [("🚫", "🟥 P0 lost row"), ("🚫", "🟧 P1 wrong key"), ("🚫", "🟨 P2 reworded title")])):
-            with self.subTest(name=name):
-                self.store.values.clear()
-                self.api = GateGitHub()
-                with patch.object(runner.urllib.request, "urlopen", self.api):
-                    job = self.autokas_review(*findings)
-                    url = self.outcome(job, *bullets)
-                    self.finalize(job, "rejected")
-                    check = self.fix_check()
-                    self.assertEqual((check["conclusion"], check["details_url"]), ("success", url))
-                    self.assertIn(url, check["output"]["summary"])
-                    self.assertEqual(check["id"], max(self.api.checks))  # GitHub goes by the newest run of a name.
-                    self.assertEqual(self.api.pr["labels"], [{"name": "autokas:rejected"}])
+        job = self.autokas_review(("P0", "Lost row"), ("P1", "Wrong key"),
+                                  ("P2", "Slow path"), ("P3", "Naming"))
+        url = self.outcome(job, ("🚫", "🟥 P0 lost row"), ("🚫", "🟧 P1 wrong key"),
+                           ("🚫", "🟨 P2 reworded title"))
+        self.finalize(job, "rejected")
+        check = self.fix_check()
+        self.assertEqual((check["conclusion"], check["details_url"]), ("success", url))
+        self.assertIn(url, check["output"]["summary"])
+        self.assertEqual(check["id"], max(self.api.checks))  # GitHub goes by the newest run of a name.
+        self.assertEqual(self.api.pr["labels"], [{"name": "autokas:rejected"}])
 
     def test_a_finding_that_is_open_blocked_or_uncertain_keeps_the_check_red(self):
         two = [("P1", "Wrong key"), ("P2", "Skipped reel")]
@@ -310,6 +303,8 @@ class FixLifecycleTests(unittest.TestCase):
                 ("finding without a verdict", "rejected", rejected, both[:1], []),
                 ("blocked finding", "rejected", rejected, [both[0], ("⛔", "P2 skipped reel")], []),
                 ("uncertain finding", "rejected", "❓ uncertain 1 · 🚫 rejected 1 · no changes", both, []),
+                ("severity-first blocked finding", "rejected", rejected, [both[0], ("🟨", "P2 skipped reel")], []),
+                ("verdict-free finding", "rejected", rejected, [both[0], ("", "P2 skipped reel")], []),
                 ("blocked job", "blocked", rejected, both, []),
                 ("no outcome comment", "rejected", None, [], []),
                 ("open review thread", "rejected", rejected, both, [thread])):
@@ -349,6 +344,58 @@ class FixLifecycleTests(unittest.TestCase):
                         self.assertEqual(newest["conclusion"], conclusion)
                         if state == "blocked":
                             self.assertEqual({check["conclusion"] for check in self.api.checks.values()}, {"failure"})
+
+    def test_blocked_trace_survives_another_heads_finalization(self):
+        job = self.autokas_review(("P2", "Skipped reel"))
+        head = self.api.pr["head"]["sha"]
+        self.outcome(job, ("🚫", "P2 skipped reel"))
+        self.finalize(job, "rejected")
+        review = runner.pr_agent_history(REPO, 42)[2]
+        other = {**copy.deepcopy(job), "key": "blocked-other", "reviewer": "coderabbit"}
+        runner.queue_fix_work(other, self.api.pr)
+        self.finalize(other, "blocked")
+        self.api.pr["head"]["sha"] = "c" * 40
+        later = {**copy.deepcopy(other), "key": "later-head"}
+        runner.queue_fix_work(later, self.api.pr)
+        self.finalize(later, "fixed")
+        self.assertIsNone(runner.review_rejection(REPO, 42, review))
+        self.assertTrue(self.store.get(f"fix-outcome:{REPO}:42:{head}")["other_blocked"])
+        self.assertFalse(self.store.get(f"fix-outcome:{REPO}:42:{'c' * 40}").get("other_blocked", False))
+
+    def test_unchanged_rejection_gate_recovers_a_block_before_deciding(self):
+        job = self.autokas_review(("P2", "Skipped reel"))
+        self.outcome(job, ("🚫", "P2 skipped reel"))
+        self.finalize(job, "rejected")
+        review = runner.pr_agent_history(REPO, 42)[2]
+        other = {**copy.deepcopy(job), "key": "blocked-other", "reviewer": "coderabbit"}
+        runner.queue_fix_work(other, self.api.pr)
+        self.api.failures[("GET", f"repos/{REPO}/pulls/42")] = TimeoutError("retry finalization")
+        self.finalize(other, "blocked")
+        self.assertTrue(runner.retained_fix_work(REPO, 42))
+        self.api.pr["head"]["sha"] = "c" * 40
+        check = runner.start_review_check(REPO, "c" * 40, "unchanged-push")
+        runner.worker.local({"repo": REPO, "pr": 42, "key": "unchanged-push",
+                             "mode": "review_rejection_check", "check": check, "review": review,
+                             "title": "diff unchanged", "recover": True})
+        self.assertFalse(runner.pending_fix_jobs(REPO, 42))
+        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
+        self.assertEqual(self.api.checks[check]["details_url"], review["html_url"])
+
+    def test_held_rejection_rechecks_the_original_head_before_restoring_success(self):
+        job = self.autokas_review(("P2", "Skipped reel"))
+        self.outcome(job, ("🚫", "P2 skipped reel"))
+        self.finalize(job, "rejected")
+        review = runner.pr_agent_history(REPO, 42)[2]
+        other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit"}
+        runner.queue_fix_work(other, self.api.pr)
+        self.api.pr["head"]["sha"] = "c" * 40
+        check = runner.start_review_check(REPO, "c" * 40, "unchanged-push")
+        runner.worker.local({"repo": REPO, "pr": 42, "key": "unchanged-push",
+                             "mode": "review_rejection_check", "check": check, "review": review,
+                             "title": "diff unchanged", "recover": True})
+        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
+        self.finalize(other, "blocked")
+        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
 
     def test_rejection_passes_an_unchanged_push_made_while_the_fixer_ran(self):
         for changed in (False, True):
