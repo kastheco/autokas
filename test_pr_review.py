@@ -1595,6 +1595,23 @@ class PRReviewStackTests(unittest.TestCase):
         self.assertEqual(self.checks[-1][2]["conclusion"], "failure")
         self.assertEqual(len(self.comments), 2)
 
+    def test_rejected_findings_pass_an_unchanged_push_unless_a_later_outcome_reopens_them(self):
+        self.review()
+        for icon, status, conclusion in (("🚫", "rejected", "success"), ("⛔", "blocked", "failure")):
+            with self.subTest(status=status):
+                url = f"https://github.com/{REPO}/pull/42#issuecomment-{len(self.outcomes)}"
+                self.outcomes.append({"user": runner.CONFIG["pr_agent"], "html_url": url, "body": (
+                    f"### {icon} {status} · checked · no changes\n\n"
+                    f"- {icon} [P1 wrong lookup]({self.comments[0]['html_url']}): checked.\n\n<!-- omp-runner:outcome:0 -->")})
+                old_head = self.git(["rev-parse", "pr2"])
+                self.git(["commit", "--amend", "-m", f"equivalent head, {status}"])
+                self.publish()
+                self.review(previous=old_head)
+                self.assertEqual(self.checks[-1][2]["conclusion"], conclusion)
+                self.assertEqual(self.checks[-1][2]["details_url"],
+                                 url if conclusion == "success" else self.comments[0]["html_url"])
+        self.assertEqual(len(self.calls), 1)
+
     def test_return_to_settled_head_preserves_settlement_on_the_next_push(self):
         self.review()
         first = self.comments[0]

@@ -25,6 +25,7 @@ class GateGitHub(ReviewGitHub):
                               "body": section("Prompt for AI Agents", "Handle a third boundary.")})
         self.requests, self.checks, self.failures = [], {}, {}
         self.next_check = 500
+        self.reviews, self.outcomes, self.threads = [], [], []
 
     def __call__(self, request, timeout):
         method = request.get_method()
@@ -37,7 +38,17 @@ class GateGitHub(ReviewGitHub):
             return Response(copy.deepcopy(self.pr))
         if path == "graphql":
             return Response({"data": {"repository": {"pullRequest": {"reviewThreads": {
-                "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
+                "nodes": self.threads, "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
+        if path == f"users/{runner.CONFIG['git_author']['name']}":
+            return Response({key: runner.CONFIG["pr_agent"][key] for key in ("id", "login")})
+        if path.startswith(f"repos/{REPO}/pulls/42/reviews?"):
+            return Response(copy.deepcopy(self.reviews))
+        if path.startswith(f"repos/{REPO}/issues/42/comments?"):
+            return Response(copy.deepcopy(self.outcomes))
+        if path.startswith(f"repos/{REPO}/commits/") and "/check-runs?" in path:
+            head = path.split("/commits/", 1)[1].split("/", 1)[0]
+            return Response({"check_runs": [copy.deepcopy(check) for check in self.checks.values()
+                                            if check["head_sha"] == head]})
         if path == f"repos/{REPO}/labels" and method == "POST":
             return Response(json.loads(request.data))
         if path == f"repos/{REPO}/issues/42/labels" and method == "POST":
@@ -241,6 +252,121 @@ class FixLifecycleTests(unittest.TestCase):
         runner.finish_review_check(REPO, check, "settle-again", "success", "adjudicated",
                                    external_id="settled:777", number=42)
         self.assertEqual(self.api.checks[check]["conclusion"], "success")
+
+    def autokas_review(self, *findings):
+        """Post autokas's own review of the current head and its failing check, then queue its fixer."""
+        head = self.api.pr["head"]["sha"]
+        user = {**runner.CONFIG["pr_agent"], "type": "Bot"}
+        findings = [{"severity": severity, "header": header, "file": "flow.js", "lines": "696-696", "content": header}
+                    for severity, header in findings]
+        self.api.review = {**copy.deepcopy(REVIEW), "user": user, "body": runner.pr_agent_marker(head, 1, findings)}
+        self.api.reviews = [self.api.review]
+        check = runner.start_review_check(REPO, head, "review")
+        runner.finish_review_check(REPO, check, "review", *runner.review_conclusion(findings),
+                                   details_url=REVIEW["html_url"], number=42)
+        runner.dispatch(runner.event_job(
+            "pull_request_review", {**event("pull_request_review", self.api.review), "sender": user}, posted_review=True))
+        return self.jobs[-1]
+
+    def outcome(self, job, *bullets, heading="🚫 rejected · already correct · no changes"):
+        """The fixer's outcome comment. bullets are (icon, title)."""
+        url = f"https://github.com/{REPO}/pull/42#issuecomment-{len(self.api.outcomes) + 1}"
+        self.api.outcomes.append({"user": runner.CONFIG["pr_agent"], "html_url": url, "body": (
+            f"### {heading}\n\n" + "\n".join(f"- {icon} [{title}]({REVIEW['html_url']}): checked." for icon, title in bullets)
+            + "\n\n<details><summary>why</summary>\n\n- ✅ [a caller](https://example/caller) is fine\n</details>\n\n"
+            + runner.fix_outcome_marker(job))})
+        return url
+
+    def fix_check(self):
+        [check] = [check for check in self.api.checks.values() if check["external_id"].startswith("pending-fix:")]
+        return check
+
+    def test_rejecting_every_open_finding_passes_the_check_and_links_the_rejection(self):
+        # the first bullet starts with the severity icon, like the outcome on wallet-pass-server#1307.
+        for name, findings, bullets in (
+                ("severity icon", [("P2", "Skipped reel")], [("🟨", "P2 skipped reel")]),
+                ("every severity", [("P0", "Lost row"), ("P1", "Wrong key"), ("P2", "Slow path"), ("P3", "Naming")],
+                 [("🚫", "🟥 P0 lost row"), ("🚫", "🟧 P1 wrong key"), ("🚫", "🟨 P2 reworded title")])):
+            with self.subTest(name=name):
+                self.store.values.clear()
+                self.api = GateGitHub()
+                with patch.object(runner.urllib.request, "urlopen", self.api):
+                    job = self.autokas_review(*findings)
+                    url = self.outcome(job, *bullets)
+                    self.finalize(job, "rejected")
+                    check = self.fix_check()
+                    self.assertEqual((check["conclusion"], check["details_url"]), ("success", url))
+                    self.assertIn(url, check["output"]["summary"])
+                    self.assertEqual(check["id"], max(self.api.checks))  # GitHub goes by the newest run of a name.
+                    self.assertEqual(self.api.pr["labels"], [{"name": "autokas:rejected"}])
+
+    def test_a_finding_that_is_open_blocked_or_uncertain_keeps_the_check_red(self):
+        two = [("P1", "Wrong key"), ("P2", "Skipped reel")]
+        both = [("🚫", "P1 wrong key"), ("🚫", "P2 skipped reel")]
+        rejected = "🚫 rejected · already correct · no changes"
+        thread = {"isResolved": False, "comments": {"nodes": [{"body": COMMENTS[0]["body"], "author": {
+            "__typename": "Bot", "login": runner.CONFIG["coderabbit"]["login"].removesuffix("[bot]")}}]}}
+        for name, state, heading, bullets, threads in (
+                ("finding without a verdict", "rejected", rejected, both[:1], []),
+                ("blocked finding", "rejected", rejected, [both[0], ("⛔", "P2 skipped reel")], []),
+                ("uncertain finding", "rejected", "❓ uncertain 1 · 🚫 rejected 1 · no changes", both, []),
+                ("blocked job", "blocked", rejected, both, []),
+                ("no outcome comment", "rejected", None, [], []),
+                ("open review thread", "rejected", rejected, both, [thread])):
+            with self.subTest(name=name):
+                self.store.values.clear()
+                self.api = GateGitHub()
+                with patch.object(runner.urllib.request, "urlopen", self.api):
+                    job = self.autokas_review(*two)
+                    self.api.threads = threads
+                    if heading:
+                        self.outcome(job, *bullets, heading=heading)
+                    self.finalize(job, state)
+                    self.assertEqual(self.fix_check()["conclusion"], "failure")
+
+    def test_another_reviewers_job_on_the_same_head_decides_with_it(self):
+        for state, conclusion in (("rejected", "success"), ("blocked", "failure")):
+            for autokas_first in (True, False):
+                with self.subTest(state=state, autokas_first=autokas_first):
+                    self.store.values.clear()
+                    self.api = GateGitHub()
+                    with patch.object(runner.urllib.request, "urlopen", self.api):
+                        job = self.autokas_review(("P2", "Skipped reel"))
+                        head = self.api.pr["head"]["sha"]
+                        other = {**copy.deepcopy(job), "key": "coderabbit-review", "reviewer": "coderabbit"}
+                        other["fix_receipt"] = f"pending-fix:{REPO}:42:{other['key']}"
+                        check = runner.start_review_check(REPO, head, other["fix_receipt"])
+                        self.store.put(other["fix_receipt"], {"head": head, "job": other, "check": check})
+                        self.outcome(job, ("🚫", "P2 skipped reel"))
+                        self.api.outcomes.append({
+                            "user": runner.CONFIG["pr_agent"], "html_url": "https://example/other",
+                            "body": f"### {'🚫 rejected' if state == 'rejected' else '⛔ blocked'} · checked · no changes\n\n"
+                                    + runner.fix_outcome_marker(other)})
+                        order = [(job, "rejected"), (other, state)]
+                        for item, result in order if autokas_first else reversed(order):
+                            self.finalize(item, result)
+                        newest = self.api.checks[max(self.api.checks)]
+                        self.assertEqual(newest["conclusion"], conclusion)
+                        if state == "blocked":
+                            self.assertEqual({check["conclusion"] for check in self.api.checks.values()}, {"failure"})
+
+    def test_rejection_passes_an_unchanged_push_made_while_the_fixer_ran(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                self.store.values.clear()
+                self.api = GateGitHub()
+                with patch.object(runner.urllib.request, "urlopen", self.api):
+                    job = self.autokas_review(("P2", "Skipped reel"))
+                    self.api.pr["head"]["sha"] = "c" * 40
+                    check = runner.start_review_check(REPO, "c" * 40, "push")
+                    runner.finish_review_check(REPO, check, "push", "failure", "1 P2", number=42,
+                                               details_url="https://example/new-review" if changed else REVIEW["html_url"])
+                    url = self.outcome(job, ("🚫", "P2 skipped reel"))
+                    self.finalize(job, "rejected")
+                    self.assertEqual(self.fix_check()["conclusion"], "failure")
+                    self.assertEqual(self.api.checks[check]["conclusion"], "failure" if changed else "success")
+                    if not changed:
+                        self.assertEqual(self.api.checks[check]["details_url"], url)
 
     def test_legacy_held_settlement_is_not_restored(self):
         self.deliver()

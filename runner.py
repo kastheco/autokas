@@ -423,7 +423,8 @@ comment, including a rewritten acknowledgment, exactly like this:
 <sub>[Modal dispatcher](<link>) · [Modal coding run](<link>) · <fix_route></sub>
 
 Status icons and words, exactly these: ✅ fixed, 🚫 rejected, ⛔ blocked,
-❓ uncertain, ↩️ already fixed. A mixed result lists each status with its count in
+❓ uncertain, ↩️ already fixed. Start every finding bullet with its status icon, never
+with its severity icon. A mixed result lists each status with its count in
 the heading, the one that most needs the owner first, for example
 "### ⛔ blocked 1 · ✅ fixed 2 · [`0e06a0f`](<commit link>)". A fix published with
 incomplete validation or remaining failures is "✅ fixed with validation limits",
@@ -1668,7 +1669,7 @@ def queue_fix_work(job: dict[str, Any], pr: dict[str, Any]) -> None:
     set_fix_label(job["repo"], job["pr"], "fixing", job["key"], pr=pr, strict=True)
 
 
-def reconcile_held_checks(repo: str, number: int, pr: dict[str, Any], state: str,
+def reconcile_held_checks(repo: str, number: int, pr: dict[str, Any], state: str, passed: bool,
                           exclude_receipt: str, fix_head: str | None) -> None:
     """Restore only passing reviews held for fixes, and only on the current head."""
     prefix = f"held-review:{repo}:{number}:"
@@ -1685,7 +1686,7 @@ def reconcile_held_checks(repo: str, number: int, pr: dict[str, Any], state: str
             CLAIMS.pop(key, None)
             continue
         payload = record["payload"]
-        if state != "fixed" and record["head"] == fix_head:
+        if not passed and record["head"] == fix_head:
             payload = {"status": "completed", "conclusion": "failure",
                        "output": {"title": f"fix {state}", "summary": f"fix {state}"}}
         github_request("PATCH", f"repos/{repo}/check-runs/{record['check']}", payload)
@@ -1714,6 +1715,11 @@ def finish_fix_work(job: dict[str, Any], state: str) -> None:
         return
     state = record.setdefault("state", state)
     record.pop("launch", None)  # An observed outcome settles any uncertain launch.
+    previous = CLAIMS.get(f"fix-outcome:{repo}:{number}", None)
+    # autokas's own findings are judged by their latest outcome comment. another reviewer's only leave this trace.
+    if (state == "blocked" and job.get("reviewer") != "pr_agent"
+            or isinstance(previous, dict) and previous.get("head") == record["head"] and previous.get("other_blocked")):
+        record["other_blocked"] = True
     CLAIMS.put(finalizing, record)
     retain_fix_reconciliation(repo, number)
     CLAIMS.pop(receipt, None)
@@ -1732,13 +1738,28 @@ def finish_fix_work(job: dict[str, Any], state: str) -> None:
     pr = {**pr, "labels": [item for item in pr.get("labels", [])
                           if item["name"] not in {f"autokas:{name}" for name in FIX_LABELS}]
           + ([{"name": f"autokas:{label}"}] if label else [])}
-    finish_review_check(repo, record.get("check"), job["key"],
-                        "success" if state == "fixed" else "failure",
-                        "fix published" if state == "fixed" else f"fix {state}", number=number,
-                        exclude_receipt=finalizing, pr=pr, strict=True, summary=record.get("reason"))
+    rejection = fix_rejection(job, record) if state == "rejected" else None
+    passed = state == "fixed" or (rejection is not None and not superseded)
+    links, review = rejection or ([], {})
+    withdrawn: dict[str, Any] = {}
+    if rejection:
+        withdrawn = {"title": f"all findings rejected · {review_conclusion(review['findings'])[1]}", "details_url": links[0],
+                     "summary": "\n\n".join(filter(None, (
+                         f"every open finding of the [review]({review['html_url']}) on this diff was rejected: "
+                         + ", ".join(f"[outcome]({link})" for link in links), record.get("reason"))))}
+    finish_review_check(repo, record.get("check"), job["key"], "success" if passed else "failure",
+                        number=number, exclude_receipt=finalizing, pr=pr, strict=True,
+                        **(withdrawn if withdrawn and passed else
+                           {"title": "fix published" if passed else f"fix {state}", "summary": record.get("reason")}))
+    if withdrawn and superseded:
+        # a push with an unchanged diff got this review's failure while the fixer still ran.
+        carried = latest_review_check(repo, pr["head"]["sha"])
+        if carried and carried.get("conclusion") == "failure" and carried.get("details_url") == review["html_url"]:
+            finish_review_check(repo, carried["id"], job["key"], "success", number=number,
+                                exclude_receipt=finalizing, pr=pr, strict=True, **withdrawn)
     CLAIMS.put(f"fix-outcome:{repo}:{number}", record)
     if not pending:
-        reconcile_held_checks(repo, number, pr, state, finalizing, record.get("head"))
+        reconcile_held_checks(repo, number, pr, state, passed, finalizing, record.get("head"))
     CLAIMS.pop(finalizing, None)
     if not pending:
         recover_fix_work(repo, number)
@@ -2111,6 +2132,59 @@ def delivered_outcome(job: dict[str, Any], marker: str) -> tuple[dict[str, Any] 
         if len(comments) < 100:
             return None, acknowledgment
     raise RuntimeError("Outcome comment pagination exceeded its limit")
+
+
+def only_rejections(body: str) -> bool:
+    """Whether an outcome comment rejects its findings and reports nothing else. bullets can start with a severity icon."""
+    shown = body.partition("<details>")[0]
+    icons = "|".join(OUTCOME_HEADINGS)
+    statuses = re.findall(icons, shown.partition("\n")[0]) + re.findall(rf"^- ({icons})", shown, re.MULTILINE)
+    return shown.startswith("### 🚫 ") and set(statuses) == {"🚫"}
+
+
+def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | None:
+    """Link the outcome that rejected every finding failing this review's check, or None while any can still be open."""
+    bullet = re.compile(rf"^- .*#pullrequestreview-{review['comment']}\)", re.MULTILINE)
+    account = github(f"users/{CONFIG['git_author']['name']}")
+    newest, rejected = None, 0
+    for page in range(1, 1000):
+        comments = github(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}")
+        for comment in comments:
+            user, body = comment.get("user") or {}, comment.get("body") or ""
+            if (user.get("id") != account["id"] or user.get("login") != account["login"]
+                    or "<!-- omp-runner:outcome:" not in body):
+                continue
+            bullets = len(bullet.findall(body.partition("<details>")[0]))
+            if bullets:
+                # comments come oldest first, so a later outcome replaces an earlier one.
+                newest, rejected = comment, bullets if only_rejections(body) else 0
+        if len(comments) < 100:
+            break
+    else:
+        raise RuntimeError("Outcome comment pagination exceeded its limit")
+    # the policy asks for one bullet per finding. fewer means a finding has no verdict, or never reached the fixer.
+    failing = fix_findings(review, bypass_depth=True)[1]
+    return newest["html_url"] if newest and rejected >= len(failing) else None
+
+
+def fix_rejection(job: dict[str, Any], record: dict[str, Any]) -> tuple[list[str], dict[str, Any]] | None:
+    """Link the outcomes that rejected every open finding on this job's head, with autokas's latest review of it.
+
+    a failed GitHub read raises, so finalization is retried."""
+    repo, number = job["repo"], job["pr"]
+    outcome, _ = delivered_outcome(job, fix_outcome_marker(job))
+    if record.get("other_blocked") or outcome is None or not only_rejections(outcome["body"]):
+        return None
+    latest = pr_agent_history(repo, number)[2]
+    if not latest or latest["head"] != record["head"]:
+        return None
+    links = [outcome["html_url"]]
+    if review_conclusion(latest["findings"])[0] == "failure":
+        link = review_rejection(repo, number, latest)
+        if link is None:
+            return None
+        links.append(link)
+    return list(dict.fromkeys(links)), latest
 
 
 def publish_missing_outcome(job: dict[str, Any], marker: str, body: str) -> None:
@@ -3540,13 +3614,23 @@ def pr_review(job: dict[str, Any]) -> None:
                 settlement = settled_review(repo, latest, exclude_check=check)
                 conclusion, counts = review_conclusion(latest["findings"])
                 title = f"diff unchanged since {latest['head'][:7]}, review skipped · {counts}"
+                details_url = latest.get("html_url")
                 if settlement:
                     conclusion, title = "success", settlement["output"]["title"]
                 elif settlement is None:
                     conclusion = "failure"
                     title = f"settlement status unknown, prior failure retained · {counts}"
+                elif conclusion == "failure":
+                    try:
+                        rejection = review_rejection(repo, number, latest)
+                    except Exception as error:
+                        rejection = None
+                        log("fix_outcomes_uncertain", repo=repo, pr=number, reason=type(error).__name__)
+                    if rejection:
+                        conclusion, details_url = "success", rejection
+                        title = f"diff unchanged since {latest['head'][:7]}, all findings rejected · {counts}"
                 finish_review_check(repo, check, job["key"], conclusion, title,
-                                    details_url=latest.get("html_url"),
+                                    details_url=details_url,
                                     external_id=(settlement["external_id"] if settlement else
                                                  f"settlement-unknown:{latest['comment']}" if settlement is None else None),
                                     number=number, recover=not job.get("review_only"))
