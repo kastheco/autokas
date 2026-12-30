@@ -381,6 +381,53 @@ class FixLifecycleTests(unittest.TestCase):
         self.assertEqual(self.api.checks[check]["conclusion"], "failure")
         self.assertEqual(self.api.checks[check]["details_url"], review["html_url"])
 
+    def test_rejection_requires_distinct_selected_findings(self):
+        job = self.autokas_review(("P1", "Wrong key"), ("P2", "Skipped reel"), ("P2", "Lost row"),
+                                  ("P3", "Naming"))
+        review = runner.pr_agent_history(REPO, 42)[2]
+        for titles, accepted in (
+                (["P1 wrong key", "P1 wrong key", "P1 wrong key"], False),
+                (["P1 wrong key", "P2 skipped reel", "P2 skipped reel"], False),
+                (["P1 wrong key", "P2 unknown", "P3 naming"], False),
+                (["P1 wrong key", "P2 skipped reel", "P2 lost row"], True)):
+            with self.subTest(titles=titles):
+                self.api.outcomes.clear()
+                url = self.outcome(job, *(("🚫", title) for title in titles))
+                self.assertEqual(runner.review_rejection(REPO, 42, review), url if accepted else None)
+
+    def test_held_rejection_lookup_failure_retains_finalization_until_retry(self):
+        job = self.autokas_review(("P2", "Skipped reel"))
+        other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit"}
+        other.pop("fix_receipt", None)
+        runner.queue_fix_work(other, self.api.pr)
+        check = self.store.get(job["fix_receipt"])["check"]
+        url = self.outcome(job, ("🚫", "P2 skipped reel"))
+        self.finalize(job, "rejected")
+        held = f"held-review:{REPO}:42:{check}"
+        self.assertIn(held, self.store.values)
+        before = copy.deepcopy(self.api.checks[check])
+        with patch.object(runner, "fix_rejection", side_effect=TimeoutError("lookup")):
+            self.finalize(other, "fixed")
+        self.assertIn(held, self.store.values)
+        self.assertEqual(self.api.checks[check], before)
+        self.assertTrue(runner.pending_fix_jobs(REPO, 42))
+        runner.worker.local({"repo": REPO, "pr": 42, "mode": "fix_reconcile", "key": "retry"})
+        self.assertNotIn(held, self.store.values)
+        self.assertFalse(runner.pending_fix_jobs(REPO, 42))
+        self.assertEqual((self.api.checks[check]["conclusion"], self.api.checks[check]["details_url"]),
+                         ("success", url))
+
+    def test_unchanged_rejection_lookup_failure_still_completes_as_failure(self):
+        job = self.autokas_review(("P2", "Skipped reel"))
+        review = runner.pr_agent_history(REPO, 42)[2]
+        check = runner.start_review_check(REPO, "c" * 40, "unchanged-push")
+        with patch.object(runner, "review_rejection", side_effect=TimeoutError("lookup")):
+            runner.worker.local({"repo": REPO, "pr": 42, "key": "unchanged-push",
+                                 "mode": "review_rejection_check", "check": check, "review": review,
+                                 "title": "diff unchanged", "recover": False})
+        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
+        self.assertEqual(self.api.checks[check]["details_url"], review["html_url"])
+
     def test_held_rejection_rechecks_the_original_head_before_restoring_success(self):
         job = self.autokas_review(("P2", "Skipped reel"))
         self.outcome(job, ("🚫", "P2 skipped reel"))

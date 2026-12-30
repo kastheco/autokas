@@ -1687,7 +1687,7 @@ def reconcile_held_checks(repo: str, number: int, pr: dict[str, Any], state: str
             continue
         if record.get("rejection_review"):
             finish_rejection_check({"repo": repo, "pr": number, "key": key, "check": record["check"],
-                                    "review": record["rejection_review"], "recover": False,
+                                    "review": record["rejection_review"], "recover": False, "held": True,
                                     "rejection_fix": record.get("rejection_fix"),
                                     "title": "review findings not all rejected", "exclude_receipt": exclude_receipt})
             continue
@@ -2162,6 +2162,7 @@ def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | No
     bullet = re.compile(rf"^- (.*#pullrequestreview-{review['comment']}\).*)$", re.MULTILINE)
     account = github(f"users/{CONFIG['git_author']['name']}")
     newest, rejected = None, 0
+    failing = fix_findings(review, bypass_depth=True)[1]
     for page in range(1, 1000):
         comments = github(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}")
         for comment in comments:
@@ -2173,13 +2174,21 @@ def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | No
             if bullets:
                 # comments come oldest first, so a later outcome replaces an earlier one.
                 newest = comment
-                rejected = len(bullets) if only_rejections(body) and all(line.startswith("🚫 ") for line in bullets) else 0
+                taken: set[int] = set()
+                if only_rejections(body) and all(line.startswith("🚫 ") for line in bullets):
+                    for line in OUTCOME_LINE.finditer(body.partition("<details>")[0]):
+                        if int(line["review"]) != review["comment"] or line["icon"] != "🚫":
+                            continue
+                        # Match before deduplication so a repeated title can't fall back to another finding.
+                        index = outcome_finding(failing, line["title"], set())
+                        if index is not None:
+                            taken.add(index)
+                rejected = len(taken)
         if len(comments) < 100:
             break
     else:
         raise RuntimeError("Outcome comment pagination exceeded its limit")
     # the policy asks for one bullet per finding. fewer means a finding has no verdict, or never reached the fixer.
-    failing = fix_findings(review, bypass_depth=True)[1]
     return newest["html_url"] if newest and rejected >= len(failing) else None
 
 
@@ -2199,6 +2208,8 @@ def finish_rejection_check(job: dict[str, Any]) -> None:
             rejection = review_rejection(repo, number, review)
     except Exception as error:
         log("fix_outcomes_uncertain", repo=repo, pr=number, reason=type(error).__name__)
+        if job.get("held"):
+            raise
     title = (f"diff unchanged since {review['head'][:7]}, all findings rejected · "
              + review_conclusion(review["findings"])[1]) if rejection else job["title"]
     finish_review_check(repo, job["check"], job["key"], "success" if rejection else "failure", title,
