@@ -22,6 +22,7 @@ class GateGitHub(ReviewGitHub):
         super().__init__()
         self.pr = {**copy.deepcopy(PR), "labels": []}
         self.findings.append({**copy.deepcopy(COMMENTS[0]), "id": 125,
+                              "html_url": f"https://github.com/{REPO}/pull/42#discussion_r125",
                               "body": section("Prompt for AI Agents", "Handle a third boundary.")})
         self.requests, self.checks, self.failures = [], {}, {}
         self.next_check = 500
@@ -269,10 +270,13 @@ class FixLifecycleTests(unittest.TestCase):
         return self.jobs[-1]
 
     def outcome(self, job, *bullets, heading="🚫 rejected · already correct · no changes"):
-        """The fixer's outcome comment. bullets are (icon, title)."""
+        """The fixer's outcome comment. bullets are (icon, title). without any, it rejects each of the job's findings."""
         url = f"https://github.com/{REPO}/pull/42#issuecomment-{len(self.api.outcomes) + 1}"
+        lines = ([(icon, title, REVIEW["html_url"]) for icon, title in bullets]
+                 or [("🚫", "finding", target["finding_url"]) for target in job["targets"]]
+                 or [("🚫", "finding", f"https://github.com/{REPO}/pull/42#pullrequestreview-{job['comment']}")])
         self.api.outcomes.append({"user": runner.CONFIG["pr_agent"], "html_url": url, "body": (
-            f"### {heading}\n\n" + "\n".join(f"- {icon} [{title}]({REVIEW['html_url']}): checked." for icon, title in bullets)
+            f"### {heading}\n\n" + "\n".join(f"- {icon} [{title}]({link}): checked." for icon, title, link in lines)
             + "\n\n<details><summary>why</summary>\n\n- ✅ [a caller](https://example/caller) is fine\n</details>\n\n"
             + runner.fix_outcome_marker(job))})
         return url
@@ -328,15 +332,12 @@ class FixLifecycleTests(unittest.TestCase):
                     with patch.object(runner.urllib.request, "urlopen", self.api):
                         job = self.autokas_review(("P2", "Skipped reel"))
                         head = self.api.pr["head"]["sha"]
-                        other = {**copy.deepcopy(job), "key": "coderabbit-review", "reviewer": "coderabbit"}
+                        other = {**copy.deepcopy(job), "key": "coderabbit-review", "reviewer": "coderabbit", "comment": 988}
                         other["fix_receipt"] = f"pending-fix:{REPO}:42:{other['key']}"
                         check = runner.start_review_check(REPO, head, other["fix_receipt"])
                         self.store.put(other["fix_receipt"], {"head": head, "job": other, "check": check})
                         self.outcome(job, ("🚫", "P2 skipped reel"))
-                        self.api.outcomes.append({
-                            "user": runner.CONFIG["pr_agent"], "html_url": "https://example/other",
-                            "body": f"### {'🚫 rejected' if state == 'rejected' else '⛔ blocked'} · checked · no changes\n\n"
-                                    + runner.fix_outcome_marker(other)})
+                        self.outcome(other, heading=f"{'🚫 rejected' if state == 'rejected' else '⛔ blocked'} · no changes")
                         order = [(job, "rejected"), (other, state)]
                         for item, result in order if autokas_first else reversed(order):
                             self.finalize(item, result)
@@ -395,6 +396,58 @@ class FixLifecycleTests(unittest.TestCase):
                 url = self.outcome(job, *(("🚫", title) for title in titles))
                 self.assertEqual(runner.review_rejection(REPO, 42, review), url if accepted else None)
 
+    def test_rejected_findings_with_the_same_title_need_a_bullet_each(self):
+        job = self.autokas_review(("P2", "Missing check"), ("P2", "Missing check"), ("P2", "Lost row"))
+        review = runner.pr_agent_history(REPO, 42)[2]
+        for titles, accepted in ((["P2 missing check", "P2 lost row"], False),
+                                 (["P2 missing check"] * 3, False),
+                                 (["P2 missing check", "P2 missing check", "P2 lost row"], True)):
+            with self.subTest(titles=titles):
+                self.api.outcomes.clear()
+                url = self.outcome(job, *(("🚫", title) for title in titles))
+                self.assertEqual(runner.review_rejection(REPO, 42, review), url if accepted else None)
+
+    def test_clean_review_does_not_replace_the_jobs_own_verdicts(self):
+        rejected = "### 🚫 rejected · already correct · no changes\n\n"
+        bullets = [f"- 🚫 [finding]({finding['html_url']}): checked.\n" for finding in self.api.findings]
+        complete = rejected + "".join(bullets)
+        for name, bodies, conclusion in (
+                ("no bullets", [rejected], "failure"),
+                ("one missing", [rejected + "".join(bullets[1:])], "failure"),
+                ("one twice", [rejected + "".join([bullets[1], *bullets[1:]])], "failure"),
+                ("all", [complete], "success"),
+                ("later block", [complete, "### ⛔ blocked · new evidence · no changes\n\n"], "failure"),
+                ("later rejection", ["### ⛔ blocked · unclear · no changes\n\n", complete], "success")):
+            with self.subTest(name=name):
+                self.store.values.clear()
+                self.api = GateGitHub()
+                with patch.object(runner.urllib.request, "urlopen", self.api):
+                    self.deliver()
+                    job = self.jobs[-1]
+                    self.api.reviews = [{**copy.deepcopy(REVIEW), "user": {**runner.CONFIG["pr_agent"], "type": "Bot"},
+                                         "body": runner.pr_agent_marker(self.api.pr["head"]["sha"], 1, [])}]
+                    self.api.outcomes = [{"user": runner.CONFIG["pr_agent"], "html_url": f"https://example/{number}",
+                                          "body": body + "\n" + runner.fix_outcome_marker(job)}
+                                         for number, body in enumerate(bodies)]
+                    self.finalize(job, "rejected")
+                    self.assertEqual(self.fix_check()["conclusion"], conclusion)
+                    if conclusion == "success":
+                        self.assertEqual(self.fix_check()["details_url"], f"https://example/{len(bodies) - 1}")
+
+    def test_autokas_job_needs_its_own_verdicts_after_a_clean_review_of_the_same_head(self):
+        for titles, conclusion in ((["P1 wrong key"], "failure"), (["P1 wrong key", "P2 skipped reel"], "success")):
+            with self.subTest(titles=titles):
+                self.store.values.clear()
+                self.api = GateGitHub()
+                with patch.object(runner.urllib.request, "urlopen", self.api):
+                    job = self.autokas_review(("P1", "Wrong key"), ("P2", "Skipped reel"))
+                    self.api.reviews = [*self.api.reviews, {
+                        **copy.deepcopy(self.api.review), "id": 988,
+                        "body": runner.pr_agent_marker(self.api.pr["head"]["sha"], 1, [])}]
+                    self.outcome(job, *(("🚫", title) for title in titles))
+                    self.finalize(job, "rejected")
+                    self.assertEqual(self.fix_check()["conclusion"], conclusion)
+
     def test_held_rejection_lookup_failure_retains_finalization_until_retry(self):
         job = self.autokas_review(("P2", "Skipped reel"))
         other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit"}
@@ -452,7 +505,7 @@ class FixLifecycleTests(unittest.TestCase):
                     self.api = GateGitHub()
                     with patch.object(runner.urllib.request, "urlopen", self.api):
                         job = self.autokas_review(("P2", "Skipped reel"))
-                        other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit"}
+                        other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit", "comment": 988}
                         other.pop("fix_receipt", None)
                         runner.queue_fix_work(other, self.api.pr)
                         self.api.pr["head"]["sha"] = "c" * 40
@@ -507,7 +560,7 @@ class FixLifecycleTests(unittest.TestCase):
 
     def test_held_fix_rejection_uses_the_latest_verdict_before_restoring(self):
         job = self.autokas_review(("P2", "Skipped reel"))
-        other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit"}
+        other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit", "comment": 988}
         other.pop("fix_receipt", None)
         runner.queue_fix_work(other, self.api.pr)
         check = self.store.get(job["fix_receipt"])["check"]

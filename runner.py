@@ -2101,13 +2101,13 @@ def already_handled_confirmed(job: dict[str, Any], pr: dict[str, Any], branch: s
 OUTCOME_HEADINGS = {"✅": "published", "🚫": "rejected", "⛔": "blocked", "❓": "uncertain", "↩️": "already handled"}
 
 
-def delivered_outcome(job: dict[str, Any], marker: str) -> tuple[dict[str, Any] | None, str | None]:
-    """Find this job's delivered bot outcome, or else the queued acknowledgment to rewrite.
+def delivered_outcome(job: dict[str, Any], marker: str, *, newest: bool = False) -> tuple[dict[str, Any] | None, str | None]:
+    """Find this job's delivered bot outcome, the first or the newest one, or else the queued acknowledgment to rewrite.
 
     a failed GitHub read raises, because it cannot establish absence."""
     repo, number = job["repo"], job["pr"]
     queued_marker = "<!-- omp-runner:queued:" + hashlib.sha256(job["key"].encode()).hexdigest() + " -->"
-    acknowledgment = None
+    acknowledgment, found = None, None
     account = github(f"users/{CONFIG['git_author']['name']}")
 
     def owned(comment):
@@ -2132,16 +2132,21 @@ def delivered_outcome(job: dict[str, Any], marker: str) -> tuple[dict[str, Any] 
             relationship = (comment.get("pull_request_url") if category == "pulls" else comment.get("issue_url"))
             expected = f"https://api.github.com/repos/{repo}/{'pulls' if category == 'pulls' else 'issues'}/{number}"
             if relationship == expected and owned(comment) and queued_marker in (comment.get("body") or ""):
-                if delivered(comment):
+                if not delivered(comment):
+                    acknowledgment = path
+                elif newest:
+                    found = comment
+                else:
                     return comment, None
-                acknowledgment = path
     for page in range(1, 1000):
         comments = github(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}")
         for comment in comments:
             if delivered(comment):
-                return comment, None
+                if not newest:
+                    return comment, None
+                found = comment
         if len(comments) < 100:
-            return None, acknowledgment
+            return found, None if found else acknowledgment
     raise RuntimeError("Outcome comment pagination exceeded its limit")
 
 
@@ -2154,6 +2159,39 @@ def only_rejections(body: str) -> bool:
             and all(bullet.startswith("🚫 ") for bullet in bullets))
 
 
+def rejects_findings(body: str, review_id: int, findings: list[dict[str, Any]]) -> bool:
+    """Whether an outcome comment rejects every one of these findings of a PR-Agent review."""
+    if not only_rejections(body):
+        return False
+    taken: set[int] = set()
+    for line in OUTCOME_LINE.finditer(body.partition("<details>")[0]):
+        if int(line["review"]) != review_id:
+            continue
+        # match before deduplication so a repeated title can't fall back to another finding.
+        index = outcome_finding(findings, line["title"], set())
+        if index is not None:
+            # findings with the same severity and title need one bullet each.
+            taken.add(next((other for other, finding in enumerate(findings) if other not in taken
+                            and finding["severity"] == findings[index]["severity"]
+                            and title_words(finding) == title_words(findings[index])), index))
+    return len(taken) == len(findings)
+
+
+def rejects_job(body: str, job: dict[str, Any], latest: dict[str, Any]) -> bool:
+    """Whether an outcome comment rejects every finding its own fix job was given. `latest` is autokas's latest review."""
+    if job.get("reviewer") == "pr_agent":
+        review: dict[str, Any] | None = latest
+        while review and review["comment"] != job["comment"]:
+            review = review["replaced"]
+        return review is not None and rejects_findings(
+            body, job["comment"], fix_findings(review, bypass_depth=bool(job.get("bypass_depth")))[1])
+    links = set(re.findall(r"^- 🚫 \[.*?\]\(\S+#(discussion_r\d+|pullrequestreview-\d+)\)",
+                           body.partition("<details>")[0], re.MULTILINE))
+    # a review without inline findings has only its own link to go by.
+    wanted = {f"discussion_r{target['comment']}" for target in job.get("targets", [])} or {f"pullrequestreview-{job['comment']}"}
+    return only_rejections(body) and wanted <= links
+
+
 def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | None:
     """Link the outcome that rejected every finding failing this review's check, or None while any can still be open."""
     record = CLAIMS.get(f"fix-outcome:{repo}:{number}:{review['head']}", None)
@@ -2161,7 +2199,7 @@ def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | No
         return None
     bullet = re.compile(rf"^- (.*#pullrequestreview-{review['comment']}\).*)$", re.MULTILINE)
     account = github(f"users/{CONFIG['git_author']['name']}")
-    newest, rejected = None, 0
+    newest, rejected = None, False
     failing = fix_findings(review, bypass_depth=True)[1]
     for page in range(1, 1000):
         comments = github(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}")
@@ -2173,23 +2211,13 @@ def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | No
             bullets = bullet.findall(body.partition("<details>")[0])
             if bullets:
                 # comments come oldest first, so a later outcome replaces an earlier one.
-                newest = comment
-                taken: set[int] = set()
-                if only_rejections(body) and all(line.startswith("🚫 ") for line in bullets):
-                    for line in OUTCOME_LINE.finditer(body.partition("<details>")[0]):
-                        if int(line["review"]) != review["comment"] or line["icon"] != "🚫":
-                            continue
-                        # Match before deduplication so a repeated title can't fall back to another finding.
-                        index = outcome_finding(failing, line["title"], set())
-                        if index is not None:
-                            taken.add(index)
-                rejected = len(taken)
+                newest, rejected = comment, rejects_findings(body, review["comment"], failing)
         if len(comments) < 100:
             break
     else:
         raise RuntimeError("Outcome comment pagination exceeded its limit")
     # the policy asks for one bullet per finding. fewer means a finding has no verdict, or never reached the fixer.
-    return newest["html_url"] if newest and rejected >= len(failing) else None
+    return newest["html_url"] if newest and rejected else None
 
 
 def finish_rejection_check(job: dict[str, Any]) -> None:
@@ -2223,13 +2251,13 @@ def fix_rejection(job: dict[str, Any], record: dict[str, Any]) -> tuple[list[str
 
     a failed GitHub read raises, so finalization is retried."""
     repo, number = job["repo"], job["pr"]
-    outcome, _ = delivered_outcome(job, fix_outcome_marker(job))
+    outcome, _ = delivered_outcome(job, fix_outcome_marker(job), newest=True)
     head_outcome = CLAIMS.get(f"fix-outcome:{repo}:{number}:{record['head']}", None)
     if (record.get("other_blocked") or isinstance(head_outcome, dict) and head_outcome.get("other_blocked")
-            or outcome is None or not only_rejections(outcome["body"])):
+            or outcome is None):
         return None
     latest = pr_agent_history(repo, number)[2]
-    if not latest or latest["head"] != record["head"]:
+    if not latest or latest["head"] != record["head"] or not rejects_job(outcome["body"], job, latest):
         return None
     links = [outcome["html_url"]]
     if review_conclusion(latest["findings"])[0] == "failure":
