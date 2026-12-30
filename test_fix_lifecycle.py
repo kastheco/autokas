@@ -397,6 +397,50 @@ class FixLifecycleTests(unittest.TestCase):
         self.finalize(other, "blocked")
         self.assertEqual(self.api.checks[check]["conclusion"], "failure")
 
+    def test_carried_rejection_waits_for_both_original_head_jobs(self):
+        for state, conclusion in (("blocked", "failure"), ("rejected", "success")):
+            for autokas_first in (True, False):
+                with self.subTest(state=state, autokas_first=autokas_first):
+                    self.store.values.clear()
+                    self.api = GateGitHub()
+                    with patch.object(runner.urllib.request, "urlopen", self.api):
+                        job = self.autokas_review(("P2", "Skipped reel"))
+                        other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit"}
+                        other.pop("fix_receipt", None)
+                        runner.queue_fix_work(other, self.api.pr)
+                        self.api.pr["head"]["sha"] = "c" * 40
+                        check = runner.start_review_check(REPO, "c" * 40, "unchanged-push")
+                        runner.finish_review_check(REPO, check, "unchanged-push", "failure", "1 P2", number=42,
+                                                   details_url=REVIEW["html_url"])
+                        url = self.outcome(job, ("🚫", "P2 skipped reel"))
+                        self.outcome(other, heading=f"{'⛔ blocked' if state == 'blocked' else '🚫 rejected'} · no changes")
+                        order = [(job, "rejected"), (other, state)]
+                        if not autokas_first:
+                            order.reverse()
+                        self.finalize(*order[0])
+                        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
+                        self.finalize(*order[1])
+                        self.assertFalse(runner.pending_fix_jobs(REPO, 42))
+                        self.assertEqual(self.api.checks[check]["conclusion"], conclusion)
+                        self.assertEqual(self.api.checks[check]["details_url"],
+                                         REVIEW["html_url"] if state == "blocked" else url)
+
+    def test_held_fix_rejection_uses_the_latest_verdict_before_restoring(self):
+        job = self.autokas_review(("P2", "Skipped reel"))
+        other = {**copy.deepcopy(job), "key": "pending-other", "reviewer": "coderabbit"}
+        other.pop("fix_receipt", None)
+        runner.queue_fix_work(other, self.api.pr)
+        check = self.store.get(job["fix_receipt"])["check"]
+        self.outcome(job, ("🚫", "P2 skipped reel"))
+        self.finalize(job, "rejected")
+        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
+        self.outcome(job, ("⛔", "P2 skipped reel"), heading="⛔ blocked · new evidence · no changes")
+        self.outcome(other)
+        self.finalize(other, "rejected")
+        self.assertFalse(runner.pending_fix_jobs(REPO, 42))
+        self.assertEqual(self.api.checks[check]["conclusion"], "failure")
+        self.assertEqual(self.api.checks[check]["details_url"], REVIEW["html_url"])
+
     def test_rejection_passes_an_unchanged_push_made_while_the_fixer_ran(self):
         for changed in (False, True):
             with self.subTest(changed=changed):

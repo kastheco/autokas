@@ -1751,6 +1751,7 @@ def finish_fix_work(job: dict[str, Any], state: str) -> None:
     withdrawn: dict[str, Any] = {}
     if rejection:
         withdrawn = {"title": f"all findings rejected · {review_conclusion(review['findings'])[1]}", "details_url": links[0],
+                     "rejection_review": review,
                      "summary": "\n\n".join(filter(None, (
                          f"every open finding of the [review]({review['html_url']}) on this diff was rejected: "
                          + ", ".join(f"[outcome]({link})" for link in links), record.get("reason"))))}
