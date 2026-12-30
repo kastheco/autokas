@@ -2144,6 +2144,9 @@ def only_rejections(body: str) -> bool:
 
 def review_rejection(repo: str, number: int, review: dict[str, Any]) -> str | None:
     """Link the outcome that rejected every finding failing this review's check, or None while any can still be open."""
+    record = CLAIMS.get(f"fix-outcome:{repo}:{number}", None)
+    if isinstance(record, dict) and record.get("head") == review["head"] and record.get("other_blocked"):
+        return None
     bullet = re.compile(rf"^- .*#pullrequestreview-{review['comment']}\)", re.MULTILINE)
     account = github(f"users/{CONFIG['git_author']['name']}")
     newest, rejected = None, 0

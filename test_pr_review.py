@@ -1612,6 +1612,27 @@ class PRReviewStackTests(unittest.TestCase):
                                  url if conclusion == "success" else self.comments[0]["html_url"])
         self.assertEqual(len(self.calls), 1)
 
+    def test_other_reviewers_blocked_finding_keeps_an_unchanged_push_red(self):
+        self.review()
+        reviewed_head = self.git(["rev-parse", "pr2"])
+        url = f"https://github.com/{REPO}/pull/42#issuecomment-1"
+        self.outcomes.append({"user": runner.CONFIG["pr_agent"], "html_url": url, "body": (
+            "### 🚫 rejected · checked · no changes\n\n"
+            f"- 🚫 [P1 wrong lookup]({self.comments[0]['html_url']}): checked.\n\n"
+            "<!-- omp-runner:outcome:0 -->")})
+        for blocked_head, conclusion in ((reviewed_head, "failure"), ("unrelated-head", "success")):
+            with self.subTest(blocked_head=blocked_head):
+                record = {"head": blocked_head, "other_blocked": True}
+                runner.CLAIMS.get.side_effect = lambda key, default=None: (
+                    record if key == f"fix-outcome:{REPO}:42" else default)
+                old_head = self.git(["rev-parse", "pr2"])
+                self.git(["commit", "--amend", "-m", f"equivalent head, {blocked_head}"])
+                self.publish()
+                self.review(previous=old_head)
+                self.assertEqual(self.checks[-1][2]["conclusion"], conclusion)
+                self.assertEqual(self.checks[-1][2]["details_url"],
+                                 self.comments[0]["html_url"] if conclusion == "failure" else url)
+
     def test_return_to_settled_head_preserves_settlement_on_the_next_push(self):
         self.review()
         first = self.comments[0]
